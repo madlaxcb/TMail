@@ -6,12 +6,13 @@ use crate::shell::ActiveTab;
 use crate::theme::TmailPalette;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Focusable as _, FontWeight, InteractiveElement,
-    ParentElement, Stateful, StatefulInteractiveElement, Styled, div,
+    MouseButton, ParentElement, Stateful, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder as _,
 };
+use mail_core::SandboxStatus;
 use mail_core::domain::{OutboundSendStatus, ShortcutScheme};
 use mail_core::ipc::LinkHitTarget;
-use mail_core::presentation::{BadgeTone, tr};
+use mail_core::presentation::{BadgeTone, sandbox_status_label, tr};
 use mail_protocol::updater::{CURRENT_APP_VERSION, CURRENT_RELEASE_SEQ};
 use mail_security::url_guard::inspect_outbound_link;
 
@@ -432,15 +433,22 @@ impl TmailShell {
         div()
             .id("raw-source-backdrop")
             .absolute()
-            .top(p.sp(48.0))
-            .left(p.sp(24.0))
-            .right(p.sp(24.0))
-            .bottom(p.sp(24.0))
+            .inset_0()
+            .occlude()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.36))
+            .p(p.sp(24.0))
             .flex()
             .items_center()
             .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.raw_source_modal = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .child(
                 div()
+                    .id("raw-source-card")
+                    .occlude()
                     .w(p.sp(760.0))
                     .max_w_full()
                     .h(p.sp(520.0))
@@ -453,6 +461,9 @@ impl TmailShell {
                     .flex()
                     .flex_col()
                     .gap(p.sp(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -564,102 +575,128 @@ impl TmailShell {
         let lang = self.settings.language;
         let (warn_bg, warn_fg, warn_border) = p.badge_colors(BadgeTone::Warning);
         div()
-            .id("att-save-confirm-modal")
+            .id("att-save-confirm-backdrop")
             .absolute()
-            .left(p.sp(220.0))
-            .bottom(p.sp(80.0))
-            .w(p.sp(460.0))
-            .p(p.sp(14.0))
-            .rounded(p.r_xl)
-            .bg(p.raised)
-            .border_1()
-            .border_color(warn_border)
+            .inset_0()
+            .occlude()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.36))
+            .p(p.sp(24.0))
             .flex()
-            .flex_col()
-            .gap(p.sp(8.0))
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pending_save_confirm = None;
+                this.status_note = tr(
+                    this.settings.language,
+                    "Cancelled saving unverified attachment.",
+                    "已取消保存未验证附件。",
+                )
+                .to_owned();
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .child(
                 div()
-                    .text_size(p.sp(13.0))
-                    .text_color(p.text_primary)
-                    .child(tr(
-                        lang,
-                        "Confirm Saving Unverified Attachment",
-                        "确认保存未验证附件",
-                    )),
-            )
-            .child(
-                div()
-                    .px(p.sp(8.0))
-                    .py(p.sp(6.0))
-                    .rounded(p.r_md)
-                    .bg(warn_bg)
-                    .text_size(p.sp(11.5))
-                    .text_color(warn_fg)
-                    .child(if lang.is_zh() {
-                        format!(
-                            "“{}”的扫描状态为「{}」（未经本地杀毒引擎验证）。请仅在信任发件人时保存。",
-                            req.filename,
-                            mail_core::presentation::scan_state_label(lang, req.scan_state)
-                        )
-                    } else {
-                        format!(
-                            "`{}` scan status is `{}` (not engine verified). Save only if you trust the sender.",
-                            req.filename,
-                            mail_core::presentation::scan_state_label(lang, req.scan_state)
-                        )
-                    }),
-            )
-            .child(
-                div()
+                    .id("att-save-confirm-modal")
+                    .occlude()
+                    .w(p.sp(480.0))
+                    .max_w_full()
+                    .p(p.sp(16.0))
+                    .rounded(p.r_xl)
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(warn_border)
                     .flex()
-                    .justify_end()
-                    .gap(p.sp(6.0))
+                    .flex_col()
+                    .gap(p.sp(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .id("btn-save-att-confirm-yes")
-                            .px(p.sp(10.0))
-                            .py(p.sp(4.0))
-                            .rounded(p.r_md)
-                            .bg(p.subtle_fill)
-                            .border_1()
-                            .border_color(warn_border)
-                            .text_size(p.sp(11.5))
-                            .text_color(warn_fg)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(pending) = this.pending_save_confirm.take() {
-                                    this.prompt_save_bytes(
-                                        pending.filename,
-                                        pending.bytes,
-                                        tr(this.settings.language, "attachment", "附件"),
-                                        cx,
-                                    );
-                                }
-                                cx.notify();
-                            }))
-                            .child(tr(lang, "Proceed to Save As…", "继续另存为…")),
+                            .text_size(p.sp(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(tr(
+                                lang,
+                                "Confirm Saving Unverified Attachment",
+                                "确认保存未验证附件",
+                            )),
                     )
                     .child(
                         div()
-                            .id("btn-save-att-confirm-cancel")
                             .px(p.sp(10.0))
-                            .py(p.sp(4.0))
+                            .py(p.sp(8.0))
                             .rounded(p.r_md)
-                            .bg(p.accent)
+                            .bg(warn_bg)
                             .text_size(p.sp(11.5))
-                            .text_color(p.text_on_accent)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pending_save_confirm = None;
-                                this.status_note = tr(
-                                    this.settings.language,
-                                    "Cancelled saving unverified attachment.",
-                                    "已取消保存未验证附件。",
+                            .text_color(warn_fg)
+                            .child(if lang.is_zh() {
+                                format!(
+                                    "“{}”的扫描状态为「{}」（未经本地杀毒引擎验证）。请仅在信任发件人时保存。",
+                                    req.filename,
+                                    mail_core::presentation::scan_state_label(lang, req.scan_state)
                                 )
-                                .to_owned();
-                                cx.notify();
-                            }))
-                            .child(tr(lang, "Cancel (Keep Safe)", "取消（保持安全）")),
+                            } else {
+                                format!(
+                                    "`{}` scan status is `{}` (not engine verified). Save only if you trust the sender.",
+                                    req.filename,
+                                    mail_core::presentation::scan_state_label(lang, req.scan_state)
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(p.sp(6.0))
+                            .child(
+                                div()
+                                    .id("btn-save-att-confirm-yes")
+                                    .px(p.sp(10.0))
+                                    .py(p.sp(5.0))
+                                    .rounded(p.r_md)
+                                    .bg(p.subtle_fill)
+                                    .border_1()
+                                    .border_color(warn_border)
+                                    .text_size(p.sp(11.5))
+                                    .text_color(warn_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(pending) = this.pending_save_confirm.take() {
+                                            this.prompt_save_bytes(
+                                                pending.filename,
+                                                pending.bytes,
+                                                tr(this.settings.language, "attachment", "附件"),
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(tr(lang, "Proceed to Save As…", "继续另存为…")),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-save-att-confirm-cancel")
+                                    .px(p.sp(10.0))
+                                    .py(p.sp(5.0))
+                                    .rounded(p.r_md)
+                                    .bg(p.accent)
+                                    .text_size(p.sp(11.5))
+                                    .text_color(p.text_on_accent)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_save_confirm = None;
+                                        this.status_note = tr(
+                                            this.settings.language,
+                                            "Cancelled saving unverified attachment.",
+                                            "已取消保存未验证附件。",
+                                        )
+                                        .to_owned();
+                                        cx.notify();
+                                    }))
+                                    .child(tr(lang, "Cancel (Keep Safe)", "取消（保持安全）")),
+                            ),
                     ),
             )
     }
@@ -669,7 +706,7 @@ impl TmailShell {
         p: &TmailPalette,
         target: &LinkHitTarget,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let lang = self.settings.language;
         let insp = inspect_outbound_link(&target.href, &target.display_text);
         let copy_url = insp
@@ -684,129 +721,156 @@ impl TmailShell {
             BadgeTone::Info
         });
         div()
+            .id("link-confirm-backdrop")
             .absolute()
-            .left(p.sp(220.0))
-            .bottom(p.sp(64.0))
-            .w(p.sp(460.0))
-            .p(p.sp(14.0))
-            .rounded(p.r_xl)
-            .bg(p.raised)
-            .border_1()
-            .border_color(tone_border)
+            .inset_0()
+            .occlude()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.36))
+            .p(p.sp(24.0))
             .flex()
-            .flex_col()
-            .gap(p.sp(8.0))
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.confirm_link_target = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .child(
                 div()
-                    .text_size(p.sp(13.0))
-                    .text_color(p.text_primary)
-                    .child(tr(
-                        lang,
-                        "External Link Security Confirmation (Main-Process Guard)",
-                        "外部链接安全确认（主进程防护）",
-                    )),
-            )
-            .child(
-                div()
-                    .px(p.sp(8.0))
-                    .py(p.sp(6.0))
-                    .rounded(p.r_md)
-                    .bg(tone_bg)
-                    .text_size(p.sp(11.5))
-                    .text_color(tone_fg)
-                    .child(format!(
-                        "{}: {} · {}: {} · {}",
-                        tr(lang, "Scheme", "协议"),
-                        insp.scheme,
-                        tr(lang, "Host", "主机"),
-                        insp.host_display,
-                        insp.safe_display_url
-                    )),
-            )
-            .child(
-                div()
+                    .id("link-confirm-card")
+                    .occlude()
+                    .w(p.sp(500.0))
+                    .max_w_full()
+                    .p(p.sp(16.0))
+                    .rounded(p.r_xl)
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(tone_border)
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(p.sp(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .id("btn-copy-link-confirm")
-                            .px(p.sp(8.0))
-                            .py(p.sp(4.0))
-                            .rounded(p.r_md)
-                            .bg(p.subtle_fill)
-                            .text_size(p.sp(11.5))
+                            .text_size(p.sp(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                                this.status_note = tr(
-                                    this.settings.language,
-                                    "Copied sanitized link to clipboard",
-                                    "已复制安全过滤后的链接到剪贴板",
-                                )
-                                .to_owned();
-                                this.confirm_link_target = None;
-                                cx.notify();
-                            }))
-                            .child(tr(lang, "Copy Link", "复制链接")),
+                            .child(tr(
+                                lang,
+                                "External Link Security Confirmation (Main-Process Guard)",
+                                "外部链接安全确认（主进程防护）",
+                            )),
                     )
-                    .child({
-                        let mut actions = div().flex().items_center().gap(p.sp(6.0));
-                        if insp.allowed {
-                            if let Some(open_url_safe) = insp.safe_open_url.clone() {
-                                let scheme_label = insp.scheme.clone();
-                                actions = actions.child(
+                    .child(
+                        div()
+                            .px(p.sp(10.0))
+                            .py(p.sp(8.0))
+                            .rounded(p.r_md)
+                            .bg(tone_bg)
+                            .text_size(p.sp(11.5))
+                            .text_color(tone_fg)
+                            .child(format!(
+                                "{}: {} · {}: {} · {}",
+                                tr(lang, "Scheme", "协议"),
+                                insp.scheme,
+                                tr(lang, "Host", "主机"),
+                                insp.host_display,
+                                insp.safe_display_url
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("btn-copy-link-confirm")
+                                    .px(p.sp(10.0))
+                                    .py(p.sp(5.0))
+                                    .rounded(p.r_md)
+                                    .bg(p.subtle_fill)
+                                    .text_size(p.sp(11.5))
+                                    .text_color(p.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_url.clone(),
+                                        ));
+                                        this.status_note = tr(
+                                            this.settings.language,
+                                            "Copied sanitized link to clipboard",
+                                            "已复制安全过滤后的链接到剪贴板",
+                                        )
+                                        .to_owned();
+                                        this.confirm_link_target = None;
+                                        cx.notify();
+                                    }))
+                                    .child(tr(lang, "Copy Link", "复制链接")),
+                            )
+                            .child({
+                                let mut actions = div().flex().items_center().gap(p.sp(6.0));
+                                if insp.allowed {
+                                    if let Some(open_url_safe) = insp.safe_open_url.clone() {
+                                        let scheme_label = insp.scheme.clone();
+                                        actions = actions.child(
+                                            div()
+                                                .id("btn-open-link-browser")
+                                                .px(p.sp(10.0))
+                                                .py(p.sp(5.0))
+                                                .rounded(p.r_md)
+                                                .bg(p.accent)
+                                                .text_size(p.sp(11.5))
+                                                .text_color(p.text_on_accent)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.open_url(&open_url_safe);
+                                                    this.status_note = format!(
+                                                        "Opened verified {scheme_label} link in browser"
+                                                    );
+                                                    this.confirm_link_target = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(tr(
+                                                    lang,
+                                                    "Open in Browser",
+                                                    "在浏览器中打开",
+                                                )),
+                                        );
+                                    }
+                                }
+                                actions.child(
                                     div()
-                                        .id("btn-open-link-browser")
+                                        .id("btn-close-link-confirm")
                                         .px(p.sp(10.0))
-                                        .py(p.sp(4.0))
+                                        .py(p.sp(5.0))
                                         .rounded(p.r_md)
-                                        .bg(p.accent)
+                                        .bg(if insp.allowed {
+                                            p.subtle_fill
+                                        } else {
+                                            p.accent
+                                        })
                                         .text_size(p.sp(11.5))
-                                        .text_color(p.text_on_accent)
+                                        .text_color(if insp.allowed {
+                                            p.text_primary
+                                        } else {
+                                            p.text_on_accent
+                                        })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.open_url(&open_url_safe);
-                                            this.status_note = format!(
-                                                "Opened verified {scheme_label} link in browser"
-                                            );
+                                        .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_link_target = None;
                                             cx.notify();
                                         }))
-                                        .child(tr(lang, "Open in Browser", "在浏览器中打开")),
-                                );
-                            }
-                        }
-                        actions.child(
-                            div()
-                                .id("btn-close-link-confirm")
-                                .px(p.sp(10.0))
-                                .py(p.sp(4.0))
-                                .rounded(p.r_md)
-                                .bg(if insp.allowed {
-                                    p.subtle_fill
-                                } else {
-                                    p.accent
-                                })
-                                .text_size(p.sp(11.5))
-                                .text_color(if insp.allowed {
-                                    p.text_primary
-                                } else {
-                                    p.text_on_accent
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_link_target = None;
-                                    cx.notify();
-                                }))
-                                .child(if insp.allowed {
-                                    tr(lang, "Dismiss (Keep Safe)", "忽略（保持安全）")
-                                } else {
-                                    tr(lang, "Blocked · Close", "已拦截 · 关闭")
-                                }),
-                        )
-                    }),
+                                        .child(if insp.allowed {
+                                            tr(lang, "Dismiss (Keep Safe)", "忽略（保持安全）")
+                                        } else {
+                                            tr(lang, "Blocked · Close", "已拦截 · 关闭")
+                                        }),
+                                )
+                            }),
+                    ),
             )
     }
 
@@ -820,6 +884,7 @@ impl TmailShell {
         let (msg_id, prev_folder, label, _gen) = toast;
         div()
             .absolute()
+            .occlude()
             .left(p.sp(68.0))
             .bottom(p.sp(16.0))
             .w(p.sp(340.0))
@@ -833,6 +898,8 @@ impl TmailShell {
             .items_center()
             .justify_between()
             .gap(p.sp(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex_1()
@@ -906,6 +973,7 @@ impl TmailShell {
         let (_, priv_fg, _) = p.badge_colors(BadgeTone::Privacy);
         div()
             .absolute()
+            .occlude()
             .right(p.sp(16.0))
             .bottom(p.sp(16.0))
             .w(p.sp(360.0))
@@ -919,6 +987,8 @@ impl TmailShell {
             .items_center()
             .justify_between()
             .gap(p.sp(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
@@ -973,31 +1043,37 @@ impl TmailShell {
         let lang = self.settings.language;
         let version_line = format!("Tmail v{CURRENT_APP_VERSION} (seq {CURRENT_RELEASE_SEQ})");
         let copy_info = format!(
-            "{version_line}\nVault: {}\nSandbox: {:?}\nLicense: MITNC-1.0 (LicenseRef-MITNC-1.0)",
+            "{version_line}\nVault: {}\nSandbox: {:?}\nLicense: MITNC-1.0 (LicenseRef-MITNC-1.0)\nRepository: https://github.com/madlaxcb/Tmail",
             self.vault.posture.mode_label, self.sandbox_caps.status
         );
         let (ok_bg, ok_fg, ok_bdr) = p.badge_colors(BadgeTone::Success);
         let (info_bg, info_fg, info_bdr) = p.badge_colors(BadgeTone::Info);
+        let (_, warn_fg, _) = p.badge_colors(BadgeTone::Warning);
+        let sandbox_icon_color = if self.sandbox_caps.status == SandboxStatus::Enforced {
+            ok_fg
+        } else {
+            warn_fg
+        };
 
         div()
             .id("about-modal-backdrop")
             .absolute()
-            .top(p.sp(0.0))
-            .left(p.sp(0.0))
-            .right(p.sp(0.0))
-            .bottom(p.sp(0.0))
+            .inset_0()
+            .occlude()
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.36))
             .flex()
             .items_center()
             .justify_center()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_about_modal = false;
+                cx.stop_propagation();
                 cx.notify();
             }))
             .child(
                 div()
                     .id("about-modal-card")
-                    .w(p.sp(440.0))
+                    .occlude()
+                    .w(p.sp(460.0))
                     .max_w_full()
                     .p(p.sp(22.0))
                     .rounded(p.r_xl)
@@ -1007,6 +1083,12 @@ impl TmailShell {
                     .flex()
                     .flex_col()
                     .gap(p.sp(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
@@ -1074,13 +1156,9 @@ impl TmailShell {
                                     .text_size(p.sp(11.5))
                                     .text_color(p.text_primary)
                                     .child(lucide_icon(ICON_LOCK, p.sp(14.0), info_fg))
-                                    .child(format!(
-                                        "{}: {}",
-                                        tr(lang, "Vault", "保险库"),
-                                        mail_core::presentation::localized_vault_mode_label(
-                                            lang,
-                                            &self.vault.posture.mode_label
-                                        )
+                                    .child(mail_core::presentation::localized_vault_mode_label(
+                                        lang,
+                                        &self.vault.posture.mode_label,
                                     )),
                             )
                             .child(
@@ -1090,10 +1168,24 @@ impl TmailShell {
                                     .gap(p.sp(8.0))
                                     .text_size(p.sp(11.5))
                                     .text_color(p.text_primary)
-                                    .child(lucide_icon(ICON_SHIELD_CHECK, p.sp(14.0), ok_fg))
+                                    .child(lucide_icon(
+                                        ICON_SHIELD_CHECK,
+                                        p.sp(14.0),
+                                        sandbox_icon_color,
+                                    ))
+                                    .child(format!(
+                                        "{}: {}",
+                                        tr(lang, "Render Sandbox", "渲染沙箱"),
+                                        sandbox_status_label(lang, self.sandbox_caps.status),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(p.sp(11.5))
+                                    .text_color(p.text_secondary)
                                     .child(tr(
                                         lang,
-                                        "Zero telemetry · Zero default remote images · Offline local PIM",
+                                        "Zero telemetry · Remote images blocked by default · Offline local PIM",
                                         "零遥测 · 默认拦截远程图片 · 离线本地日历/任务/联系人",
                                     )),
                             )
@@ -1127,6 +1219,13 @@ impl TmailShell {
                                             .text_color(info_fg)
                                             .child("SQLCipher 4 + Ed25519"),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .pt(p.sp(2.0))
+                                    .text_size(p.sp(10.5))
+                                    .text_color(p.text_tertiary)
+                                    .child("Copyright (c) 2026 madlaxcb · github.com/madlaxcb/Tmail"),
                             ),
                     )
                     .child(

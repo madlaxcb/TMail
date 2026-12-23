@@ -1072,15 +1072,6 @@ pub fn render_calendar_view<V: 'static>(
         .flex()
         .flex_col()
         .child(toolbar)
-        .when_some(ym_picker, |d, card| {
-            d.child(
-                div()
-                    .absolute()
-                    .top(p.sp(pim_ui::TOOLBAR_H + 4.0))
-                    .left(p.sp(16.0))
-                    .child(card),
-            )
-        })
         .child(
             div()
                 .flex_1()
@@ -1090,5 +1081,17 @@ pub fn render_calendar_view<V: 'static>(
                 .child(left_grid)
                 .child(right_panel),
         )
+        .when_some(ym_picker, |d, card| {
+            d.child(
+                div()
+                    .absolute()
+                    .occlude()
+                    .top(p.sp(pim_ui::TOOLBAR_H + 4.0))
+                    .left(p.sp(16.0))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(card),
+            )
+        })
         .into_any_element()
 }

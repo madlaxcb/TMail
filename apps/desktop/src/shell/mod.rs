@@ -2586,6 +2586,7 @@ impl Render for TmailShell {
                                 div()
                                     .id("m-sidebar-drawer-small")
                                     .absolute()
+                                    .occlude()
                                     .top(px(0.0))
                                     .bottom(px(0.0))
                                     .left(p.sp(f32::from(LAYOUT.activity_rail_width)))
@@ -2593,6 +2594,12 @@ impl Render for TmailShell {
                                     .bg(p.sidebar)
                                     .border_r_1()
                                     .border_color(p.border_strong)
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .child(self.render_sidebar(&p, cx)),
                             )
                         })
@@ -2728,6 +2735,7 @@ impl Render for TmailShell {
                                 div()
                                     .id("m-sidebar-drawer-med")
                                     .absolute()
+                                    .occlude()
                                     .top(px(0.0))
                                     .bottom(px(0.0))
                                     .left(p.sp(f32::from(LAYOUT.activity_rail_width)))
@@ -2735,6 +2743,12 @@ impl Render for TmailShell {
                                     .bg(p.sidebar)
                                     .border_r_1()
                                     .border_color(p.border_strong)
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .child(self.render_sidebar(&p, cx)),
                             )
                         })

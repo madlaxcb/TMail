@@ -401,16 +401,20 @@ pub fn render_command_palette<V: 'static>(
         .id("cmd-pal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
+        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.28))
         .pt(px(48.0))
         .flex()
         .items_start()
         .justify_center()
         .on_click(cx.listener(move |this, _, _, cx| {
             on_dismiss(this, cx);
+            cx.stop_propagation();
         }))
         .child(
             div()
                 .id("cmd-pal-card")
+                .occlude()
                 .w(px(600.0))
                 .p(px(14.0))
                 .rounded(p.r_xl)
@@ -420,6 +424,8 @@ pub fn render_command_palette<V: 'static>(
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })

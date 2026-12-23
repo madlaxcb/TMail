@@ -7,6 +7,25 @@
 
 ---
 
+## 软件截图
+
+| | |
+| :---: | :---: |
+| ![主窗口](assets/screenshots/main-window.png) | ![深色主题](assets/screenshots/main-window-dark.png) |
+| 三栏主窗口与阅读面板 | 深色主题 |
+| ![写信](assets/screenshots/compose.png) | ![安全中心](assets/screenshots/security-center.png) |
+| 写信：Markdown 实时预览与草稿自动保存 | 安全与隐私中心：恶意附件隔离 |
+| ![日历](assets/screenshots/calendar.png) | ![任务](assets/screenshots/tasks.png) |
+| 日历 | 任务 |
+| ![通讯录](assets/screenshots/contacts.png) | ![设置](assets/screenshots/settings-accounts.png) |
+| 通讯录 | 设置：保险库、账户、代理与 DNS |
+| ![设置](assets/screenshots/settings-antivirus-filters.png) | ![设置](assets/screenshots/settings-privacy-notifications.png) |
+| 设置：杀毒、别名、过滤规则与外观 | 设置：快捷键、外发隐私与通知 |
+
+*界面完整支持中英双语；截图为简体中文界面。*
+
+---
+
 ## 安全与隐私架构
 
 - **默认零外联 & 外联账本**：零遥测、零远程头像 / Favicon / BIMI、默认不静默检查更新。所有外部请求均按 5 类外联账本（`ImapSmtp`、`OAuth2`、`RemoteImageProxy`、`ManualDkimDns`、`ManualUpdateCheck`）记录，可在安全中心随时审计。

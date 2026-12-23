@@ -3223,9 +3223,11 @@ impl TmailShell {
                     div()
                         .id("reader-link-bubble-ctx")
                         .absolute()
+                        .occlude()
                         .left(p.sp(14.0))
                         .bottom(p.sp(14.0))
                         .cursor_pointer()
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .context_menu(move |menu, _window, _cx| {
                             let sw1 = sw_link.clone();
                             let sw2 = sw_link.clone();

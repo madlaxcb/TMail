@@ -7,6 +7,25 @@ It isolates untrusted HTML/MIME/PDF parsing inside a zero-network, zero-write OS
 
 ---
 
+## Screenshots
+
+| | |
+| :---: | :---: |
+| ![Main window](assets/screenshots/main-window.png) | ![Dark theme](assets/screenshots/main-window-dark.png) |
+| Three-pane main window with the reader pane | Dark theme |
+| ![Compose](assets/screenshots/compose.png) | ![Security Center](assets/screenshots/security-center.png) |
+| Compose with Markdown preview and autosaved drafts | Security & Privacy Center with a quarantined attachment |
+| ![Calendar](assets/screenshots/calendar.png) | ![Tasks](assets/screenshots/tasks.png) |
+| Calendar | Tasks |
+| ![Contacts](assets/screenshots/contacts.png) | ![Settings](assets/screenshots/settings-accounts.png) |
+| Contacts | Settings: vault, accounts, proxy and DNS |
+| ![Settings](assets/screenshots/settings-antivirus-filters.png) | ![Settings](assets/screenshots/settings-privacy-notifications.png) |
+| Settings: antivirus, aliases, filter rules and appearance | Settings: shortcuts, outbound privacy and notifications |
+
+*The UI is fully bilingual (English / Simplified Chinese); the screenshots show the Simplified Chinese UI.*
+
+---
+
 ## Security & Privacy Architecture
 
 - **Zero-Egress-by-Default & Outbound Ledger**: No telemetry, no remote avatars/favicons/BIMI, no background update checks by default. Every outbound request is categorized into a 5-category ledger (`ImapSmtp`, `OAuth2`, `RemoteImageProxy`, `ManualDkimDns`, `ManualUpdateCheck`) inspectable in the Security Center.
