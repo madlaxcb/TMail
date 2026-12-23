@@ -1,0 +1,105 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/desktop",
+    "apps/desktop-iced",
+    "apps/content-worker",
+    "crates/mail-app-host",
+    "crates/mail-core",
+    "crates/mail-protocol",
+    "crates/mail-storage",
+    "crates/mail-renderer",
+    "crates/mail-security",
+    "crates/mail-platform",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+url = "2.5"
+mail-parser = { version = "0.11.9", default-features = false, features = ["full_encoding"] }
+html5ever = "0.40.1"
+markup5ever = "0.40.0"
+ammonia = "4.2.6"
+cssparser = "0.38.0"
+blitz-dom = { version = "0.3.0-beta.7", default-features = false, features = ["floats", "system-fonts", "text-transform-icu"] }
+blitz-html = { version = "0.3.0-beta.7", default-features = false }
+blitz-paint = { version = "0.3.0-beta.7", default-features = false }
+blitz-traits = { version = "0.3.0-beta.7", default-features = false }
+anyrender = "0.16.0"
+anyrender_vello_cpu = { version = "0.20.0", default-features = false }
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+parley = { version = "0.14.0", default-features = false, features = ["std", "system"] }
+fontique = { version = "0.14.0", default-features = false, features = ["fontconfig-dlopen"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
+jpeg-decoder = "0.3.2"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled-sqlcipher", "modern_sqlite"] }
+sqlcipher-src = "421.0.0"
+cc = "1.2"
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+chacha20poly1305 = "0.10.1"
+hkdf = "0.12.4"
+sha2 = "0.10.9"
+flate2 = "1.1"
+idna = "1.1"
+psl = "2.1"
+unicode-normalization = "0.1"
+unicode-script = "0.5"
+unicode-security = "0.1"
+uuid = { version = "1.11", features = ["v4"] }
+getrandom = "0.3"
+base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+rustls-pki-types = "1"
+rustls-platform-verifier = "0.7"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+oo7 = { version = "0.6.0", default-features = false, features = ["async-std", "native_crypto"] }
+pollster = "0.4.0"
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11", "font-kit"] }
+gpui-component = "=0.11.0"
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "image", "tokio"] }
+libc = "0.2"
+seccompiler = "0.5.0"
+landlock = "0.4.8"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+debug = 1
+
+[profile.test]
+debug = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[patch.crates-io]
+gpui-pre-windows = { path = "third_party/gpui-pre-windows" }

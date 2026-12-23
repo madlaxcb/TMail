@@ -1,0 +1,79 @@
+[package]
+name = "tmail-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mail-protocol = { path = "../../crates/mail-protocol" }
+mail-renderer = { path = "../../crates/mail-renderer" }
+mail-security = { path = "../../crates/mail-security" }
+
+[[bin]]
+name = "fuzz_imap_wire"
+path = "fuzz_targets/fuzz_imap_wire.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_smtp_wire"
+path = "fuzz_targets/fuzz_smtp_wire.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_auth_results"
+path = "fuzz_targets/fuzz_auth_results.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_modified_utf7"
+path = "fuzz_targets/fuzz_modified_utf7.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pre_scan"
+path = "fuzz_targets/fuzz_pre_scan.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_html_sanitize"
+path = "fuzz_targets/fuzz_html_sanitize.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_css_sanitize"
+path = "fuzz_targets/fuzz_css_sanitize.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_zip_guard"
+path = "fuzz_targets/fuzz_zip_guard.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_url_guard"
+path = "fuzz_targets/fuzz_url_guard.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mpcmdrun_parser"
+path = "fuzz_targets/fuzz_mpcmdrun_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_markdown_composer"
+path = "fuzz_targets/fuzz_markdown_composer.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mime_parser"
+path = "fuzz_targets/fuzz_mime_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_svg_sanitize"
+path = "fuzz_targets/fuzz_svg_sanitize.rs"
+doc = false

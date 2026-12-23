@@ -1,0 +1,187 @@
+# Tmail UI Design Tokens — Tmail UI Design Plan v1.1 §4
+# Single source of truth for spacing, layout, motion, typography, and color.
+# Consumed by mail-core::presentation and the desktop frontends.
+
+[meta]
+version = "1.1"
+base_font_size_px = 13
+zoom_steps = [90, 100, 110, 125, 150]
+
+[radius]
+base = 10
+presets = { square = 0, small = 5, default = 10, large = 15 }
+sm_ratio = 0.4
+md_ratio = 0.6
+lg_ratio = 1.0
+xl_ratio = 1.4
+
+[spacing]
+s1 = 4
+s2 = 8
+s3 = 12
+s4 = 16
+s5 = 20
+s6 = 24
+s8 = 32
+
+[layout]
+titlebar_height = 40
+activity_rail_width = 52
+sidebar_default_width = 248
+sidebar_min_width = 200
+sidebar_max_width = 320
+list_default_width = 360
+list_min_width = 300
+list_max_width = 480
+toolbar_height = 48
+reader_min_width = 480
+min_window_width = 720
+min_window_height = 520
+tile_size_px = 512
+
+[motion]
+fast_ms = 120
+base_ms = 180
+slow_ms = 240
+enter_easing = "cubic-bezier(0.2, 0, 0, 1)"
+exit_easing = "cubic-bezier(0.4, 0, 1, 1)"
+
+[typography]
+windows_ui = ["Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI"]
+windows_mono = ["Cascadia Mono", "Consolas"]
+linux_ui = ["Inter", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "sans-serif"]
+linux_mono = ["JetBrains Mono", "monospace"]
+cjk_fallback = ["zh-CN", "zh-HK", "zh-TW", "ja", "ko"]
+
+# scale entries: [font_size_px, line_height_px, font_weight]
+[typography.scale]
+caption = [11, 16, 500]
+small = [12, 16, 400]
+body = [13, 20, 400]
+body_strong = [13, 20, 600]
+title = [15, 22, 600]
+subject = [20, 28, 600]
+display = [24, 32, 600]
+
+[light.surface]
+chrome = "#EEF1F5"
+sidebar = "#F6F7F9"
+list = "#FFFFFF"
+reader = "#FFFFFF"
+paper = "#FFFFFF"
+raised = "#FFFFFF"
+
+[light.fill]
+subtle_alpha = 0.045
+hover_alpha = 0.075
+pressed_alpha = 0.105
+selected = "#E7EEFD"
+
+[light.border]
+subtle = "#E4E7EC"
+strong = "#8C95A3"
+
+[light.text]
+primary = "#1A1D23"
+secondary = "#5A6270"
+tertiary = "#636B78"
+on_accent = "#FFFFFF"
+
+[light.accent]
+default = "#2563EB"
+hover = "#1D4ED8"
+subtle = "#E8EFFE"
+
+[light.status]
+success = "#15803D"
+neutral = "#6B7280"
+warning = "#B45309"
+danger = "#DC2626"
+privacy = "#7C3AED"
+info = "#2563EB"
+
+[dark.surface]
+chrome = "#111316"
+sidebar = "#16181C"
+list = "#1A1C20"
+reader = "#1D1F24"
+paper = "#FFFFFF"
+raised = "#24272D"
+
+[dark.fill]
+subtle_alpha = 0.05
+hover_alpha = 0.08
+pressed_alpha = 0.11
+selected = "#1F2C47"
+
+[dark.border]
+subtle = "#2A2D33"
+strong = "#6B7280"
+
+[dark.text]
+primary = "#E7E9EC"
+secondary = "#A5ACB8"
+tertiary = "#8B94A3"
+on_accent = "#0E1117"
+
+[dark.accent]
+default = "#5B8DEF"
+hover = "#78A2F2"
+subtle = "#1E2B45"
+
+[dark.status]
+success = "#4ADE80"
+neutral = "#9CA3AF"
+warning = "#FBBF24"
+danger = "#F87171"
+privacy = "#A78BFA"
+info = "#5B8DEF"
+
+[high_contrast.surface]
+chrome = "#000000"
+sidebar = "#05070A"
+list = "#080B10"
+reader = "#0B0E14"
+paper = "#FFFFFF"
+raised = "#111622"
+
+[high_contrast.fill]
+subtle_alpha = 0.08
+hover_alpha = 0.14
+pressed_alpha = 0.20
+selected = "#162C5B"
+
+[high_contrast.border]
+subtle = "#5E6778"
+strong = "#B9C2D0"
+
+[high_contrast.text]
+primary = "#FFFFFF"
+secondary = "#E5E7EB"
+tertiary = "#CBD5E1"
+on_accent = "#000000"
+
+[high_contrast.accent]
+default = "#7DD3FC"
+hover = "#BAE6FD"
+subtle = "#0F2942"
+
+[high_contrast.status]
+success = "#4ADE80"
+neutral = "#D1D5DB"
+warning = "#FDE047"
+danger = "#FCA5A5"
+privacy = "#DDD6FE"
+info = "#7DD3FC"
+
+[palette.folders]
+inbox = "#2563EB"
+star = "#F59E0B"
+sent = "#0EA5E9"
+archive = "#8B5CF6"
+spam = "#F97316"
+trash = "#EF4444"
+drafts = "#EC4899"
+
+[palette.accounts]
+colors = ["#2563EB", "#0284C7", "#0D9488", "#16A34A", "#65A30D", "#CA8A04", "#EA580C", "#DC2626", "#E11D48", "#C026D3", "#7C3AED", "#4F46E5"]

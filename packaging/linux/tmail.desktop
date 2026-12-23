@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Tmail
+GenericName=Zero-Egress Mail Client
+Comment=Zero-egress encrypted email workspace with sandboxed content rendering
+Exec=/usr/bin/tmail %u
+Icon=tmail
+Terminal=false
+Categories=Network;Email;
+StartupWMClass=tmail-desktop
+Keywords=email;mail;imap;smtp;privacy;

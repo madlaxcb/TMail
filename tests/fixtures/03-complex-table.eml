@@ -1,0 +1,22 @@
+From: Build Digest <ci@builds.invalid>
+To: dev@corp.invalid
+Subject: Complex Table & Sanitization Check
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+
+<html>
+<head>
+  <style>
+    @import url("https://evil.invalid/style.css");
+    .card { border: 1px solid rgb(208, 213, 221); position: fixed; z-index: 999999; width: 100%; }
+  </style>
+</head>
+<body>
+  <table class="card" cellpadding="6" cellspacing="0">
+    <tr><th colspan="2">Tmail Verification Matrix</th></tr>
+    <tr><td>OS Sandbox</td><td>Enforced or Fail-Closed</td></tr>
+    <tr><td>Slice Height</td><td>512 px BGRA8</td></tr>
+  </table>
+  <script>alert("xss-must-be-stripped")</script>
+</body>
+</html>

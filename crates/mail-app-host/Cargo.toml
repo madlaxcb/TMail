@@ -1,0 +1,21 @@
+[package]
+name = "mail-app-host"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+mail-core = { path = "../mail-core" }
+mail-protocol = { path = "../mail-protocol" }
+mail-storage = { path = "../mail-storage" }
+mail-security = { path = "../mail-security" }
+mail-platform = { path = "../mail-platform" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

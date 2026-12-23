@@ -1,0 +1,34 @@
+From: Mail Spoofer <spoof@untrusted.invalid>
+To: sec-ops@corp.invalid
+Subject: Urgent Invoice & Security Verification
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="boundary-phish-05"
+
+--boundary-phish-05
+Content-Type: text/html; charset=UTF-8
+
+<html>
+<body>
+  <p>Verify your login immediately:</p>
+  <p><a href="https://paypa1.example.invalid/login">https://www.paypal.com/verify</a></p>
+  <p><a href="https://xn--pple-43d.invalid/account">Apple Security Center</a></p>
+</body>
+</html>
+
+--boundary-phish-05
+Content-Type: application/octet-stream; name="=?UTF-8?B?aW52b2ljZV9ncOKArmNvZC5leGU=?="
+Content-Disposition: attachment; filename="=?UTF-8?B?aW52b2ljZV9ncOKArmNvZC5leGU=?="
+Content-Transfer-Encoding: base64
+
+TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAgAAAAA4fug4AtAnNIbgBTM0hVGhpcyBwcm9ncmFtIGNhbm5vdCBiZSBydW4gaW4gRE9TIG1v
+ZGUuDQ0KJAAAAAAAAABQRQA=
+
+--boundary-phish-05
+Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document; name="report.docx"
+Content-Disposition: attachment; filename="report.docx"
+Content-Transfer-Encoding: base64
+
+UEsDBBQAAAAIAEdvb2RkZW1v
+
+--boundary-phish-05--

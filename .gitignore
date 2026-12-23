@@ -1,0 +1,26 @@
+# Rust build output
+/target/
+
+# Distribution output (keep placeholder)
+/dist/*
+!/dist/.gitkeep
+
+# Local caches and toolchains
+/.cache/
+/.tools/
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+
+# Temporary email files
+*.eml.tmp
+
+# OS artifacts
+.DS_Store
+
+# Local internal documentation, agent rules, and working media (never push to public GitHub)
+/docs/
+/AGENTS.md
+/Gemini_Generated_Image_*.png

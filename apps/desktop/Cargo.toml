@@ -1,0 +1,26 @@
+[package]
+name = "tmail-desktop"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+mail-app-host = { path = "../../crates/mail-app-host" }
+mail-core = { path = "../../crates/mail-core" }
+mail-protocol = { path = "../../crates/mail-protocol" }
+mail-storage = { path = "../../crates/mail-storage" }
+mail-security = { path = "../../crates/mail-security" }
+mail-platform = { path = "../../crates/mail-platform" }
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+gpui.workspace = true
+gpui-platform.workspace = true
+gpui-component.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

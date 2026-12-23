@@ -1,0 +1,8 @@
+[build]
+target-dir = "target"
+
+[env]
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_LIBTOMCRYPT -DSQLCIPHER_CRYPTO_CUSTOM=sqlcipher_ltc_setup -DLTC_NO_ASM -DLTC_NO_TEST"
+
+[net]
+git-fetch-with-cli = true

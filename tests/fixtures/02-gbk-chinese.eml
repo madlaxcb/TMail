@@ -1,0 +1,8 @@
+From: Zhang Wei <zhangwei@partner.invalid>
+To: alice@mail.invalid
+Subject: GBK Legacy Encoding Compatibility
+MIME-Version: 1.0
+Content-Type: text/plain; charset=GBK
+Content-Transfer-Encoding: quoted-printable
+
+=D6=D0=CE=C4=B2=E2=CA=D4 - Phase 0 Stage 1 GBK decoding verification.

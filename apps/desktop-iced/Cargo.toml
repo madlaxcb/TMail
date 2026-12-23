@@ -1,0 +1,15 @@
+[package]
+name = "tmail-desktop-iced"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+mail-app-host = { path = "../../crates/mail-app-host" }
+mail-core = { path = "../../crates/mail-core" }
+mail-platform = { path = "../../crates/mail-platform" }
+mail-protocol = { path = "../../crates/mail-protocol" }
+mail-security = { path = "../../crates/mail-security" }
+serde_json.workspace = true
+iced.workspace = true

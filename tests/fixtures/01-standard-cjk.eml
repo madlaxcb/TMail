@@ -1,0 +1,26 @@
+From: Elena Rostova <elena@partner.invalid>
+To: sec-ops@corp.invalid
+Subject: Q4 Architecture Review & 中文排版兼容性测试
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="boundary-cjk-01"
+
+--boundary-cjk-01
+Content-Type: text/plain; charset=UTF-8
+
+Hello team,
+Phase 0 mixed script check:
+简体中文 / 繁體中文 / 日本語テスト / 한국어 테스트
+Remote images remain blocked until user consent.
+
+--boundary-cjk-01
+Content-Type: text/html; charset=UTF-8
+
+<html>
+<body style="background: rgb(255, 255, 255); color: rgb(26, 29, 35);">
+  <h2>Phase 0 Mixed Typography Digest</h2>
+  <p><em>Italic telemetry line</em> — 简体中文 / 繁體中文 / 日本語テスト / 한국어.</p>
+  <p>Remote tracker: <img src="https://tracker.invalid/pixel.png" alt="blocked pixel"></p>
+  <p><a href="https://docs.tmail.invalid/architecture">Open architecture specification</a></p>
+</body>
+</html>
+--boundary-cjk-01--
