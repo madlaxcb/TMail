@@ -67,6 +67,7 @@ pub struct DerivedKeyBundle {
     pub master_key: SecretKey,
     pub db_key: SecretKey,
     pub blob_key: SecretKey,
+    pub blob_db_key: SecretKey,
     pub oauth_key: SecretKey,
 }
 
@@ -83,6 +84,7 @@ impl DerivedKeyBundle {
             master_key: master.clone(),
             db_key: expand(b"tmail-sqlcipher-db-v1")?,
             blob_key: expand(b"tmail-aead-blob-v1")?,
+            blob_db_key: expand(b"tmail-sqlcipher-blobdb-v1")?,
             oauth_key: expand(b"tmail-oauth-token-v1")?,
         })
     }

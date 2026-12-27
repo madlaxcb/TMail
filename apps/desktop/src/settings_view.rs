@@ -55,6 +55,8 @@ pub fn render_settings_view<V: 'static>(
     sync_failures: &[SyncFailureRecord],
     pending_delete_account_id: Option<&str>,
     precache_note: Option<&str>,
+    prerender_cache_count: usize,
+    prerender_in_flight: bool,
     update_url_input: &Entity<InputState>,
     update_checking: bool,
     update_downloading: bool,
@@ -105,6 +107,8 @@ pub fn render_settings_view<V: 'static>(
     on_toggle_extract_otp: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_toggle_compose_in_tab: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_toggle_auto_sync_idle: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
+    on_toggle_prerender_new_mail: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
+    on_clear_render_cache: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_toggle_precache: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_run_precache_batch: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_reclaim_memory: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
@@ -946,6 +950,57 @@ pub fn render_settings_view<V: 'static>(
                         on_toggle_auto_sync_idle(this, cx);
                     })),
                 ),
+            ))
+            .child(row(
+                tr(
+                    lang,
+                    "Pre-render New Mail on Sync (Instant Open)",
+                    "同步新邮件时自动预绘制（点击秒开）",
+                ),
+                tr(
+                    lang,
+                    "Default OFF; fetches & pre-renders up to 8 newest unread inbox messages in the sandboxed worker on sync (96 MiB RAM cap; remote images stay blocked)",
+                    "默认关闭；同步到新未读邮件时自动拉取加密正文并在沙箱内预绘制（最多最新 8 封，内存缓存上限 96 MiB，远程图片保持拦截），点击即可秒加载",
+                ),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        chip(
+                            "set-prerender-sync-toggle",
+                            if settings.prerender_new_mail_on_sync {
+                                tr(lang, "Pre-render on Sync: ON", "同步预绘制：开").to_owned()
+                            } else {
+                                tr(lang, "Pre-render on Sync: OFF", "同步预绘制：关").to_owned()
+                            },
+                            settings.prerender_new_mail_on_sync,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_toggle_prerender_new_mail(this, cx);
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "set-clear-render-cache",
+                            if lang.is_zh() {
+                                if prerender_in_flight {
+                                    format!("清空预绘制缓存（已就绪 {prerender_cache_count} · 绘制中…）")
+                                } else {
+                                    format!("清空预绘制缓存（已就绪 {prerender_cache_count}）")
+                                }
+                            } else if prerender_in_flight {
+                                format!("Clear Render Cache ({prerender_cache_count} ready · working…)")
+                            } else {
+                                format!("Clear Render Cache ({prerender_cache_count} ready)")
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_clear_render_cache(this, cx);
+                        })),
+                    ),
             ))
             .child(row(
                 tr(lang, "Sandboxed Worker Body FTS5 Precache", "沙箱 Worker 正文 FTS5 预缓存"),

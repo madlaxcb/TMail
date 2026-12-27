@@ -146,12 +146,12 @@ pub struct DeletedAccountBlobs {
     pub deleted_messages: usize,
 }
 
-/// Blob UUIDs and row counts cleaned when permanently purging messages.
+/// Blob `(account_id, uuid)` pairs and row counts cleaned when permanently purging messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeletedMessageBlobs {
     pub purged_messages: usize,
-    pub raw_mail_uuids: Vec<String>,
-    pub attachment_uuids: Vec<String>,
+    pub raw_mail_uuids: Vec<(String, String)>,
+    pub attachment_uuids: Vec<(String, String)>,
 }
 
 fn map_sync_failure_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncFailureRecord> {
@@ -642,15 +642,15 @@ impl MailDatabase {
             if !seen.insert(msg_id.as_str()) {
                 continue;
             }
-            let found: Option<(i64, String, Option<String>)> = tx
+            let found: Option<(i64, String, String, Option<String>)> = tx
                 .query_row(
-                    "SELECT rowid, folder_id, raw_blob_uuid FROM messages WHERE id = ?1",
+                    "SELECT rowid, account_id, folder_id, raw_blob_uuid FROM messages WHERE id = ?1",
                     params![msg_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(|e| format!("lookup purge message failed: {e}"))?;
-            let Some((rowid, folder_id, raw_uuid)) = found else {
+            let Some((rowid, acct_id, folder_id, raw_uuid)) = found else {
                 continue;
             };
             affected_folders.insert(folder_id);
@@ -664,13 +664,14 @@ impl MailDatabase {
                     .query_map(params![msg_id], |r| r.get::<_, String>(0))
                     .map_err(|e| format!("query purge attachment blobs: {e}"))?;
                 for item in rows {
-                    result
-                        .attachment_uuids
-                        .push(item.map_err(|e| format!("row purge attachment blob: {e}"))?);
+                    result.attachment_uuids.push((
+                        acct_id.clone(),
+                        item.map_err(|e| format!("row purge attachment blob: {e}"))?,
+                    ));
                 }
             }
             if let Some(u) = raw_uuid {
-                result.raw_mail_uuids.push(u);
+                result.raw_mail_uuids.push((acct_id, u));
             }
             tx.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rowid])
                 .map_err(|e| format!("delete purge fts row failed: {e}"))?;
@@ -2697,20 +2698,101 @@ impl MailDatabase {
         Ok(out)
     }
 
-    pub fn delete_draft(&self, draft_id: &str) -> Result<Option<String>, String> {
-        let blob_uuid: Option<String> = self
+    pub fn delete_draft(&self, draft_id: &str) -> Result<Option<(String, String)>, String> {
+        let row: Option<(String, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT body_blob_uuid FROM drafts WHERE id = ?1",
+                "SELECT account_id, body_blob_uuid FROM drafts WHERE id = ?1",
                 params![draft_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| format!("lookup delete_draft failed: {e}"))?;
         self.conn
             .execute("DELETE FROM drafts WHERE id = ?1", params![draft_id])
             .map_err(|e| format!("delete_draft failed: {e}"))?;
-        Ok(blob_uuid)
+        Ok(row.and_then(|(acct, u)| u.map(|uuid| (acct, uuid))))
+    }
+
+    /// Collects all live non-quarantine blob references across `messages`, `attachments`,
+    /// `drafts`, and `outbound_queue` for main-DB-driven migration and GC.
+    pub fn list_all_live_blob_refs(&self) -> Result<Vec<crate::blob_store::BlobRefRecord>, String> {
+        use crate::blob_store::{BlobKind, BlobRefRecord};
+        let mut out = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT account_id, raw_blob_uuid FROM messages WHERE raw_blob_uuid IS NOT NULL")
+                .map_err(|e| format!("prepare live message refs: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("query live message refs: {e}"))?;
+            for item in rows {
+                let (account_id, uuid) = item.map_err(|e| format!("row live message ref: {e}"))?;
+                out.push(BlobRefRecord {
+                    account_id,
+                    kind_tag: BlobKind::RawMessage.tag_id(),
+                    uuid,
+                });
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT m.account_id, a.blob_uuid
+                     FROM attachments a
+                     JOIN messages m ON a.message_id = m.id
+                     WHERE a.blob_uuid IS NOT NULL AND a.quarantined = 0",
+                )
+                .map_err(|e| format!("prepare live attachment refs: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("query live attachment refs: {e}"))?;
+            for item in rows {
+                let (account_id, uuid) = item.map_err(|e| format!("row live attachment ref: {e}"))?;
+                out.push(BlobRefRecord {
+                    account_id,
+                    kind_tag: BlobKind::Attachment.tag_id(),
+                    uuid,
+                });
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT account_id, body_blob_uuid FROM drafts WHERE body_blob_uuid IS NOT NULL")
+                .map_err(|e| format!("prepare live draft refs: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("query live draft refs: {e}"))?;
+            for item in rows {
+                let (account_id, uuid) = item.map_err(|e| format!("row live draft ref: {e}"))?;
+                out.push(BlobRefRecord {
+                    account_id,
+                    kind_tag: BlobKind::Draft.tag_id(),
+                    uuid,
+                });
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT account_id, raw_blob_uuid FROM outbound_queue WHERE raw_blob_uuid IS NOT NULL")
+                .map_err(|e| format!("prepare live outbound refs: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("query live outbound refs: {e}"))?;
+            for item in rows {
+                let (account_id, uuid) = item.map_err(|e| format!("row live outbound ref: {e}"))?;
+                out.push(BlobRefRecord {
+                    account_id,
+                    kind_tag: BlobKind::RawMessage.tag_id(),
+                    uuid,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub fn save_app_settings(
@@ -4841,7 +4923,14 @@ mod tests {
         };
         db.upsert_draft(&draft).unwrap();
         assert_eq!(db.list_drafts(Some("acct-p5")).unwrap().len(), 1);
-        assert!(db.delete_draft("draft-1").unwrap().is_some());
+        let deleted_draft = db.delete_draft("draft-1").unwrap();
+        assert_eq!(
+            deleted_draft,
+            Some((
+                "acct-p5".to_owned(),
+                "00000000-0000-4000-8000-000000000123".to_owned()
+            ))
+        );
 
         let prefs = AppSettingsRecord {
             radius_base: 15,
@@ -5189,10 +5278,13 @@ mod tests {
             .purge_folder_messages(Some("acct-smime"), "trash")
             .unwrap();
         assert_eq!(trash_purged.purged_messages, 1);
-        assert_eq!(trash_purged.raw_mail_uuids, vec!["raw-custom-1".to_owned()]);
+        assert_eq!(
+            trash_purged.raw_mail_uuids,
+            vec![("acct-smime".to_owned(), "raw-custom-1".to_owned())]
+        );
         assert_eq!(
             trash_purged.attachment_uuids,
-            vec!["att-custom-1".to_owned()]
+            vec![("acct-smime".to_owned(), "att-custom-1".to_owned())]
         );
         assert!(
             db.search_messages(Some("acct-smime"), None, "receipt", 10)

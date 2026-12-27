@@ -134,6 +134,96 @@ pub(crate) struct PendingSaveConfirmation {
     pub scan_state: ScanState,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RenderCacheKey {
+    pub message_id: String,
+    pub viewport_width_px: u32,
+    pub scale_factor_milli: u32,
+    pub dark_mode_adapt: bool,
+}
+
+pub(crate) const MAX_RENDER_CACHE_ENTRIES: usize = 24;
+pub(crate) const MAX_RENDER_CACHE_BYTES: usize = 96 * 1024 * 1024;
+pub(crate) const PRERENDER_NEW_MAIL_BATCH_LIMIT: usize = 8;
+
+/// Bounded in-memory LRU cache of sandboxed worker render outputs (`Arc<RenderImage>` tiles)
+/// so pre-rendered or recently viewed messages open instantaneously with zero re-rasterization.
+#[derive(Default)]
+pub(crate) struct RenderedMailCache {
+    entries: std::collections::VecDeque<(RenderCacheKey, WorkerRenderResult, usize)>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl RenderedMailCache {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: std::collections::VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1024 * 1024),
+        }
+    }
+
+    fn estimate_bytes(res: &WorkerRenderResult) -> usize {
+        res.tiles
+            .iter()
+            .map(|t| {
+                (t.meta.width_px as usize)
+                    .saturating_mul(t.meta.height_px as usize)
+                    .saturating_mul(4)
+            })
+            .sum()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn contains(&self, key: &RenderCacheKey) -> bool {
+        self.entries.iter().any(|(k, _, _)| k == key)
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &RenderCacheKey) -> Option<WorkerRenderResult> {
+        let pos = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let item = self.entries.remove(pos)?;
+        let cloned = item.1.clone();
+        self.entries.push_back(item);
+        Some(cloned)
+    }
+
+    pub(crate) fn insert(&mut self, key: RenderCacheKey, result: WorkerRenderResult) -> bool {
+        if result.worker_error.is_some() || result.circuit_tripped {
+            return false;
+        }
+        let bytes = Self::estimate_bytes(&result);
+        if bytes > self.max_bytes {
+            return false;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &key) {
+            if let Some((_, _, old_bytes)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.entries.push_back((key, result, bytes));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            if let Some((_, _, evicted_bytes)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
 /// Main GPUI view hosting the 5-zone Tmail layout, SQLCipher search, and `--gallery`.
 pub(crate) type CachedOtpEntry = ((String, usize, bool), Option<String>);
 
@@ -217,9 +307,12 @@ pub struct TmailShell {
     pub(crate) settings_scroll_handle: ScrollHandle,
     pub(crate) supervisor: Arc<Mutex<WorkerSupervisor>>,
     pub(crate) latest_render: Option<WorkerRenderResult>,
+    pub(crate) render_cache: RenderedMailCache,
     pub(crate) render_in_flight: bool,
     pub(crate) render_generation: u64,
     pub(crate) render_started_at: Option<Instant>,
+    pub(crate) prerender_generation: u64,
+    pub(crate) prerender_in_flight: bool,
     pub(crate) sync_in_flight: bool,
     pub(crate) backfill_in_flight: bool,
     pub(crate) server_search_in_flight: bool,
@@ -305,6 +398,11 @@ pub struct TmailShell {
         Vec<mail_protocol::thunderbird_import::ThunderbirdProfileCandidate>,
     pub(crate) import_in_flight: bool,
     pub(crate) import_note: Option<(BadgeTone, String)>,
+    pub(crate) storage_stats: mail_app_host::storage_bridge::BlobStorageStats,
+    pub(crate) storage_migrating: bool,
+    pub(crate) storage_migrate_pause: Arc<AtomicBool>,
+    pub(crate) storage_gc_busy: bool,
+    pub(crate) storage_note: Option<(BadgeTone, String)>,
     pub(crate) pim: pim_actions::PimShellState,
     pub(crate) status_note: String,
 }
@@ -856,6 +954,7 @@ impl TmailShell {
                 detail,
             }
         };
+        let storage_stats = vault.blob_storage_stats();
         let mut shell = Self {
             focus_handle: cx.focus_handle(),
             is_dark: effective_dark,
@@ -940,9 +1039,12 @@ impl TmailShell {
             settings_scroll_handle: ScrollHandle::new(),
             supervisor: Arc::new(Mutex::new(WorkerSupervisor::discover())),
             latest_render: None,
+            render_cache: RenderedMailCache::new(MAX_RENDER_CACHE_ENTRIES, MAX_RENDER_CACHE_BYTES),
             render_in_flight: false,
             render_generation: 0,
             render_started_at: None,
+            prerender_generation: 0,
+            prerender_in_flight: false,
             sync_in_flight: false,
             backfill_in_flight: false,
             server_search_in_flight: false,
@@ -1027,6 +1129,11 @@ impl TmailShell {
             tb_detected_profiles,
             import_in_flight: false,
             import_note: None,
+            storage_stats,
+            storage_migrating: false,
+            storage_migrate_pause: Arc::new(AtomicBool::new(false)),
+            storage_gc_busy: false,
+            storage_note: None,
             pim,
             status_note: format!(
                 "Zero-egress renderer · CJK: {}",
@@ -1908,6 +2015,8 @@ impl Render for TmailShell {
                     &self.sync_failures,
                     self.pending_delete_account_id.as_deref(),
                     self.precache_note.as_deref(),
+                    self.render_cache.len(),
+                    self.prerender_in_flight,
                     &self.update_url_input,
                     self.update_checking,
                     self.update_downloading,
@@ -2159,6 +2268,44 @@ impl Render for TmailShell {
                         cx.notify();
                     },
                     |this, cx| {
+                        this.settings.prerender_new_mail_on_sync =
+                            !this.settings.prerender_new_mail_on_sync;
+                        this.persist_settings();
+                        if this.settings.prerender_new_mail_on_sync {
+                            this.status_note = tr(
+                                this.settings.language,
+                                "Auto pre-render on new mail sync enabled (warming up recent unread inbox mail)",
+                                "已开启同步新邮件自动预绘制（正在后台预绘制最新未读收件箱邮件）",
+                            )
+                            .to_owned();
+                            this.trigger_prerender_new_mail(cx);
+                        } else {
+                            this.prerender_generation = this.prerender_generation.saturating_add(1);
+                            this.prerender_in_flight = false;
+                            this.status_note = tr(
+                                this.settings.language,
+                                "Auto pre-render on new mail sync disabled",
+                                "已关闭同步新邮件自动预绘制",
+                            )
+                            .to_owned();
+                        }
+                        cx.notify();
+                    },
+                    |this, cx| {
+                        this.prerender_generation = this.prerender_generation.saturating_add(1);
+                        this.prerender_in_flight = false;
+                        this.render_cache.clear();
+                        this.precache_note = Some(
+                            tr(
+                                this.settings.language,
+                                "Cleared pre-rendered mail tile cache from memory.",
+                                "已清空内存中的邮件预绘制缓存。",
+                            )
+                            .to_owned(),
+                        );
+                        cx.notify();
+                    },
+                    |this, cx| {
                         this.settings.background_body_precache =
                             !this.settings.background_body_precache;
                         this.persist_settings();
@@ -2166,10 +2313,17 @@ impl Render for TmailShell {
                     },
                     |this, cx| this.run_precache_batch_now(8, cx),
                     |this, cx| {
+                        this.prerender_generation = this.prerender_generation.saturating_add(1);
+                        this.prerender_in_flight = false;
+                        this.render_cache.clear();
                         let ok = this.vault.reclaim_idle_memory_now().unwrap_or(false);
-                        this.precache_note = Some(format!(
-                            "Idle memory shrunk cleanly (SQLite shrink + OS reclaim={ok})"
-                        ));
+                        this.precache_note = Some(if this.settings.language.is_zh() {
+                            format!("已释放空闲内存与预绘制缓存（SQLite 压缩 + 系统回收={ok}）")
+                        } else {
+                            format!(
+                                "Idle memory & render cache shrunk cleanly (SQLite shrink + OS reclaim={ok})"
+                            )
+                        });
                         cx.notify();
                     },
                     |this, cx| {
@@ -3103,5 +3257,63 @@ mod tests {
 
         assert_eq!(sanitize_suggested_filename("../\u{202E}evil/invoice.pdf"), "evilinvoice.pdf");
         assert_eq!(infer_local_attachment_mime("report.bin", b"%PDF-1.7\n"), "application/pdf");
+    }
+
+    #[test]
+    fn rendered_mail_cache_enforces_lru_and_skips_errors() {
+        use mail_core::{PixelFormat, RenderStage};
+        use mail_core::ipc::{Stage1Summary, Stage2Result};
+
+        let make_res = |req_id: u64, err: Option<&str>| WorkerRenderResult {
+            sandbox: SandboxStatus::Enforced,
+            sandbox_detail: "ok".to_owned(),
+            stage1: Stage1Summary {
+                request_id: req_id,
+                subject: "Subj".to_owned(),
+                from_display: "Alice".to_owned(),
+                from_address: "alice@example.invalid".to_owned(),
+                plain_text: "hello".to_owned(),
+                has_html: true,
+                attachments: Vec::new(),
+                remote_resource_count: 0,
+                remote_image_urls: Vec::new(),
+            },
+            stage2: Stage2Result {
+                request_id: req_id,
+                stage: RenderStage::SanitizedHtmlTiles,
+                document_height_px: 100,
+                pixel_format: PixelFormat::Bgra8,
+                tiles: Vec::new(),
+                links: Vec::new(),
+                text_boxes: Vec::new(),
+            },
+            tiles: Vec::new(),
+            worker_error: err.map(|s| s.to_owned()),
+            circuit_tripped: false,
+        };
+        let key = |id: &str| RenderCacheKey {
+            message_id: id.to_owned(),
+            viewport_width_px: 720,
+            scale_factor_milli: 1000,
+            dark_mode_adapt: false,
+        };
+
+        let mut cache = RenderedMailCache::new(2, 10 * 1024 * 1024);
+        assert!(!cache.insert(key("err"), make_res(0, Some("boom"))));
+        assert_eq!(cache.len(), 0);
+
+        assert!(cache.insert(key("m1"), make_res(1, None)));
+        assert!(cache.insert(key("m2"), make_res(2, None)));
+        // Touch m1 so m2 becomes oldest LRU.
+        assert!(cache.get_mut(&key("m1")).is_some());
+        assert!(cache.insert(key("m3"), make_res(3, None)));
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains(&key("m1")));
+        assert!(!cache.contains(&key("m2")));
+        assert!(cache.contains(&key("m3")));
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
     }
 }

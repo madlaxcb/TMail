@@ -351,6 +351,7 @@ impl TmailShell {
                         let _ = run_bounded_worker_precache(&vault, &supervisor, 4);
                     }
                     let _ = vault.idle_reparse_step(1);
+                    let _ = vault.incremental_vacuum_blobs(32);
                     let _ = vault.shrink_db_memory();
                     reclaim_idle_heap();
                 })
@@ -909,6 +910,7 @@ impl TmailShell {
                 shell.flush_notifications_with_settings();
                 shell.refresh_account_metadata();
                 shell.reload_messages_from_vault(cx);
+                shell.trigger_prerender_new_mail(cx);
                 cx.notify();
             });
         })
@@ -1176,6 +1178,7 @@ impl TmailShell {
                 shell.flush_notifications_with_settings();
                 shell.refresh_account_metadata();
                 shell.reload_messages_from_vault(cx);
+                shell.trigger_prerender_new_mail(cx);
                 cx.notify();
             });
         })
@@ -1377,6 +1380,7 @@ impl TmailShell {
                         shell.flush_notifications_with_settings();
                         shell.refresh_account_metadata();
                         shell.reload_messages_from_vault(cx);
+                        shell.trigger_prerender_new_mail(cx);
                         cx.notify();
                     });
                 }
@@ -1486,6 +1490,7 @@ impl TmailShell {
                         shell.flush_notifications_with_settings();
                         shell.refresh_account_metadata();
                         shell.reload_messages_from_vault(cx);
+                        shell.trigger_prerender_new_mail(cx);
                         cx.notify();
                     });
                 }
@@ -3022,15 +3027,42 @@ impl TmailShell {
         let Some(range) = self.selected_text_box_range else {
             return false;
         };
-        let Some(res) = self.latest_render.as_ref() else {
-            return false;
+        let show_html_tiles = !self.prefer_plain_text
+            && self.latest_render.as_ref().is_some_and(|r| {
+                r.stage2.stage == mail_core::RenderStage::SanitizedHtmlTiles && !r.tiles.is_empty()
+            });
+        let txt = if show_html_tiles {
+            let Some(res) = self.latest_render.as_ref() else {
+                return false;
+            };
+            extract_selected_text_boxes_text(&res.stage2.text_boxes, Some(range))
+        } else {
+            let body_text = self
+                .latest_render
+                .as_ref()
+                .map(|r| r.stage1.plain_text.clone())
+                .filter(|t| !t.is_empty())
+                .or_else(|| self.current_message().map(|m| m.preview.clone()))
+                .unwrap_or_default();
+            let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+            super::reader_pane::split_plain_text_lines_bounded(&body_text, 4000)
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx >= lo && *idx <= hi)
+                .map(|(_, l)| l)
+                .collect::<Vec<_>>()
+                .join("\n")
         };
-        let txt = extract_selected_text_boxes_text(&res.stage2.text_boxes, Some(range));
         if txt.is_empty() {
             return false;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(txt));
-        self.status_note = "Copied selected HTML text to clipboard".to_owned();
+        self.status_note = mail_core::presentation::tr(
+            self.settings.language,
+            "Copied selected text to clipboard",
+            "已复制选中文本到剪贴板",
+        )
+        .to_owned();
         cx.notify();
         true
     }
@@ -3716,6 +3748,53 @@ impl TmailShell {
         let zoom_milli = self.zoom_milli;
         let viewport_w_px = self.last_reader_viewport_w;
         let dark_html_adapt = self.settings.dark_html_adapt;
+        let cache_key = super::RenderCacheKey {
+            message_id: msg.id.clone(),
+            viewport_width_px: viewport_w_px,
+            scale_factor_milli: zoom_milli,
+            dark_mode_adapt: dark_html_adapt,
+        };
+        let is_cacheable_render = !allow_remote && resolved_imgs.is_empty();
+
+        // Instant zero-IPC hit when this message was pre-rendered or recently viewed.
+        if is_cacheable_render {
+            if let Some(cached) = self.render_cache.get_mut(&cache_key) {
+                self.render_generation = self.render_generation.saturating_add(1);
+                if self.active_attachments.is_empty() && !cached.stage1.attachments.is_empty() {
+                    let _ = self
+                        .vault
+                        .sync_stage1_attachments_to_db(&msg_id_check, &cached.stage1.attachments);
+                    self.active_attachments = load_attachment_metas(&self.vault, &msg_id_check);
+                }
+                let auto_urls = if !self.vault.enterprise_policy().lock_remote_content_blocked
+                    && self.auto_remote_attempted_msg_id.as_deref() != Some(msg_id_check.as_str())
+                    && self.resolved_remote_images.is_empty()
+                    && self.remote_failed_reasons.is_empty()
+                    && !cached.stage1.remote_image_urls.is_empty()
+                {
+                    self.vault
+                        .whitelisted_urls_for_sender(&sender_for_wl, &cached.stage1.remote_image_urls)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                self.sandbox_caps = SandboxCapabilities {
+                    status: cached.sandbox,
+                    detail: cached.sandbox_detail.clone(),
+                };
+                self.hovered_link = None;
+                self.latest_render = Some(cached);
+                self.render_in_flight = false;
+                self.render_started_at = None;
+                if !auto_urls.is_empty() {
+                    self.auto_remote_attempted_msg_id = Some(msg_id_check);
+                    self.load_remote_images_via_proxy(auto_urls, cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+
         let needs_fetch = msg.raw_blob_uuid.is_none() && msg.uid.is_some();
         if needs_fetch {
             self.status_note = mail_core::presentation::tr(
@@ -3820,6 +3899,9 @@ impl TmailShell {
                         detail: result.sandbox_detail.clone(),
                     };
                     shell.hovered_link = None;
+                    if is_cacheable_render {
+                        shell.render_cache.insert(cache_key, result.clone());
+                    }
                     shell.latest_render = Some(result);
                     shell.render_in_flight = false;
                     shell.render_started_at = None;
@@ -3828,6 +3910,190 @@ impl TmailShell {
                         shell.load_remote_images_via_proxy(auto_urls, cx);
                     }
                     shell.schedule_idle_reclaim(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Pre-renders up to `PRERENDER_NEW_MAIL_BATCH_LIMIT` newest unread inbox messages in the
+    /// sandboxed worker right after sync so clicking a new message paints instantaneously.
+    /// Respects foreground render priority and never loads remote images or marks mail read.
+    pub(crate) fn trigger_prerender_new_mail(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.prerender_new_mail_on_sync {
+            return;
+        }
+        let cur_vw = self.last_reader_viewport_w;
+        let cur_zoom = self.zoom_milli;
+        let cur_dark = self.settings.dark_html_adapt;
+        let candidates: Vec<MessageRecord> = self
+            .vault
+            .search_messages(None, Some("inbox"), "", 40)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| {
+                m.unread
+                    && !self.render_cache.contains(&super::RenderCacheKey {
+                        message_id: m.id.clone(),
+                        viewport_width_px: cur_vw,
+                        scale_factor_milli: cur_zoom,
+                        dark_mode_adapt: cur_dark,
+                    })
+            })
+            .take(super::PRERENDER_NEW_MAIL_BATCH_LIMIT)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+
+        self.prerender_generation = self.prerender_generation.saturating_add(1);
+        let gen = self.prerender_generation;
+        self.prerender_in_flight = true;
+        let vault = self.vault.clone();
+        let supervisor = Arc::clone(&self.supervisor);
+
+        cx.spawn(async move |this, cx| {
+            for msg in candidates {
+                // Yield whenever a foreground user click is actively rendering so foreground
+                // navigation always grabs the worker lock first.
+                let mut job_params: Option<(u32, u32, bool)> = None;
+                for _ in 0..40 {
+                    let state = this
+                        .read_with(cx, |shell, _| {
+                            if !shell.settings.prerender_new_mail_on_sync
+                                || shell.prerender_generation != gen
+                            {
+                                return (false, false, 0, 0, false, true);
+                            }
+                            let key = super::RenderCacheKey {
+                                message_id: msg.id.clone(),
+                                viewport_width_px: shell.last_reader_viewport_w,
+                                scale_factor_milli: shell.zoom_milli,
+                                dark_mode_adapt: shell.settings.dark_html_adapt,
+                            };
+                            let already_cached = shell.render_cache.contains(&key);
+                            let fg_busy = shell.render_in_flight;
+                            (
+                                true,
+                                fg_busy,
+                                shell.last_reader_viewport_w,
+                                shell.zoom_milli,
+                                shell.settings.dark_html_adapt,
+                                already_cached,
+                            )
+                        })
+                        .unwrap_or((false, false, 0, 0, false, true));
+
+                    let (still_active, fg_busy, vw, zoom, dark, already_cached) = state;
+                    if !still_active {
+                        return;
+                    }
+                    if already_cached {
+                        job_params = None;
+                        break;
+                    }
+                    if !fg_busy {
+                        job_params = Some((vw, zoom, dark));
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                }
+
+                let Some((vw, zoom, dark)) = job_params else {
+                    continue;
+                };
+
+                let v_bg = vault.clone();
+                let sup_bg = Arc::clone(&supervisor);
+                let msg_bg = msg.clone();
+                let (rendered, fetched_blob_uuid) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (raw_eml, new_blob_uuid) = match v_bg.ensure_raw_eml_or_fetch(
+                            &msg_bg.account_id,
+                            &msg_bg.id,
+                            msg_bg.raw_blob_uuid.as_deref(),
+                            msg_bg.uid,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(_) => return (None, None),
+                        };
+                        let empty_imgs = HashMap::new();
+                        let mut guard = sup_bg.lock().expect("worker supervisor lock");
+                        let res = guard.render_message(&RenderJobInput {
+                            account_id: &msg_bg.account_id,
+                            message_id: &msg_bg.id,
+                            subject_hint: &msg_bg.subject,
+                            sender_hint: &msg_bg.sender_address,
+                            plain_fallback: &msg_bg.preview,
+                            raw_eml: &raw_eml,
+                            viewport_width_px: vw,
+                            scale_factor_milli: zoom,
+                            allow_remote_content: false,
+                            resolved_remote_images: &empty_imgs,
+                            dark_mode_adapt: dark,
+                        });
+                        (Some(res), new_blob_uuid)
+                    })
+                    .await;
+
+                let Some(result) = rendered else {
+                    continue;
+                };
+                let msg_id = msg.id.clone();
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(ref new_uuid) = fetched_blob_uuid {
+                        if let Some(m) = shell.messages.iter_mut().find(|m| m.id == msg_id) {
+                            m.raw_blob_uuid = Some(new_uuid.clone());
+                        }
+                        shell.ledger_entries =
+                            shell.vault.recent_ledger_entries(20).unwrap_or_default();
+                    }
+                    let inserted_atts = shell
+                        .vault
+                        .sync_stage1_attachments_to_db(&msg_id, &result.stage1.attachments)
+                        .unwrap_or(0);
+                    if inserted_atts > 0 {
+                        if let Some(m) = shell.messages.iter_mut().find(|m| m.id == msg_id) {
+                            m.has_attachments = true;
+                        }
+                    }
+                    let _ = shell
+                        .vault
+                        .index_stage1_body_for_fts(&msg_id, &result.stage1.plain_text);
+
+                    let cache_key = super::RenderCacheKey {
+                        message_id: msg_id.clone(),
+                        viewport_width_px: vw,
+                        scale_factor_milli: zoom,
+                        dark_mode_adapt: dark,
+                    };
+                    shell.render_cache.insert(cache_key, result.clone());
+
+                    if shell.selected_msg_id == msg_id
+                        && shell.latest_render.is_none()
+                        && shell.last_reader_viewport_w == vw
+                        && shell.zoom_milli == zoom
+                        && shell.settings.dark_html_adapt == dark
+                    {
+                        if inserted_atts > 0 || shell.active_attachments.is_empty() {
+                            shell.active_attachments =
+                                load_attachment_metas(&shell.vault, &msg_id);
+                        }
+                        shell.latest_render = Some(result);
+                        shell.render_in_flight = false;
+                        shell.render_started_at = None;
+                        cx.notify();
+                    }
+                });
+            }
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.prerender_generation == gen {
+                    shell.prerender_in_flight = false;
                     cx.notify();
                 }
             });

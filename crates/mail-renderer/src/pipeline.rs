@@ -434,6 +434,44 @@ fn strip_html_fallback(html: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn extract_bare_http_urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        let candidate = &rest[pos..];
+        let mut end = candidate.len();
+        for (idx, ch) in candidate.char_indices() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '<' | '>' | '"' | '\'' | '`' | '，' | '。' | '；' | '：' | '）' | '】' | '》' | '」' | '』'
+                )
+            {
+                end = idx;
+                break;
+            }
+        }
+        let mut url = &candidate[..end];
+        while let Some(last) = url.chars().last() {
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+                url = &url[..url.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        if url.len() > "http://a.b".len() {
+            out.push(url.to_owned());
+        }
+        let advance = end.max(1);
+        if advance >= candidate.len() {
+            break;
+        }
+        rest = &candidate[advance..];
+    }
+    out
+}
+
 fn host_mismatch_or_homograph(href: &str, display_text: &str) -> (bool, bool) {
     let Ok(url) = Url::parse(href.trim()) else {
         return (false, false);
@@ -671,13 +709,55 @@ pub fn render_stage2_tiles_with_assets(
     let mut text_boxes = Vec::new();
     let doc_w_css = (width_px as f32) / (scale as f32);
     let doc_h_css = css_height.max(1.0);
+    let mut existing_link_hrefs: std::collections::HashSet<String> =
+        links.iter().map(|l| l.href.clone()).collect();
     if let Ok(text_ids) =
-        doc.query_selector_all("p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, pre, a")
+        doc.query_selector_all("p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, pre, a, div")
     {
-        for node_id in text_ids.into_iter().take(2000) {
+        for node_id in text_ids.into_iter().take(2500) {
             let Some(node) = doc.get_node(node_id) else {
                 continue;
             };
+            // For `<div>` containers (common in Gmail/Outlook HTML), skip outer wrappers
+            // that contain nested block elements so only leaf text lines become hitboxes.
+            if node
+                .element_data()
+                .is_some_and(|el| &*el.name.local == "div")
+            {
+                let has_block_child = node.children.iter().any(|&cid| {
+                    doc.get_node(cid)
+                        .and_then(|c| c.element_data())
+                        .is_some_and(|el| {
+                            matches!(
+                                &*el.name.local,
+                                "div"
+                                    | "p"
+                                    | "table"
+                                    | "tbody"
+                                    | "thead"
+                                    | "tr"
+                                    | "ul"
+                                    | "ol"
+                                    | "li"
+                                    | "blockquote"
+                                    | "pre"
+                                    | "section"
+                                    | "article"
+                                    | "header"
+                                    | "footer"
+                                    | "h1"
+                                    | "h2"
+                                    | "h3"
+                                    | "h4"
+                                    | "h5"
+                                    | "h6"
+                            )
+                        })
+                });
+                if has_block_child {
+                    continue;
+                }
+            }
             let text = node
                 .text_content()
                 .split_whitespace()
@@ -692,15 +772,39 @@ pub fn render_stage2_tiles_with_assets(
             if rect.width <= 0.0 || rect.height <= 0.0 {
                 continue;
             }
-            text_boxes.push(TextSpanBox {
-                bounds: NormalizedRect {
-                    x: ((rect.x as f32) / doc_w_css).clamp(0.0, 1.0),
-                    y: ((rect.y as f32) / doc_h_css).clamp(0.0, 1.0),
-                    width: ((rect.width as f32) / doc_w_css).clamp(0.0, 1.0),
-                    height: ((rect.height as f32) / doc_h_css).clamp(0.0, 1.0),
-                },
-                text,
-            });
+            let bounds = NormalizedRect {
+                x: ((rect.x as f32) / doc_w_css).clamp(0.0, 1.0),
+                y: ((rect.y as f32) / doc_h_css).clamp(0.0, 1.0),
+                width: ((rect.width as f32) / doc_w_css).clamp(0.0, 1.0),
+                height: ((rect.height as f32) / doc_h_css).clamp(0.0, 1.0),
+            };
+            // Also detect bare `http://` / `https://` URLs pasted into non-anchor text blocks
+            // without `<a href>` (never scan inside `<a>` or blocks containing `<a>`, so spoofed
+            // anchor display text like `<a href="evil">https://bank.com</a>` cannot spawn a decoy link).
+            let is_or_has_anchor = node
+                .element_data()
+                .is_some_and(|el| &*el.name.local == "a")
+                || node.children.iter().any(|&cid| {
+                    doc.get_node(cid)
+                        .and_then(|c| c.element_data())
+                        .is_some_and(|el| &*el.name.local == "a")
+                });
+            if !is_or_has_anchor {
+                for url in extract_bare_http_urls(&text) {
+                    if existing_link_hrefs.insert(url.clone()) {
+                        let (text_host_mismatch, is_homograph_punycode) =
+                            host_mismatch_or_homograph(&url, &url);
+                        links.push(LinkHitTarget {
+                            bounds,
+                            href: url.clone(),
+                            display_text: url,
+                            text_host_mismatch,
+                            is_homograph_punycode,
+                        });
+                    }
+                }
+            }
+            text_boxes.push(TextSpanBox { bounds, text });
         }
     }
 
@@ -811,5 +915,36 @@ mod tests {
             b"Reporting-MTA: dns; mail.example.invalid"
         );
         assert_eq!(default_attachment_filename("application/pdf", 0), "document-1.pdf");
+    }
+
+    #[test]
+    fn gmail_style_div_leaf_blocks_and_bare_urls_produce_text_boxes_and_links() {
+        let html = concat!(
+            "<div><div>示例简报标题</div>",
+            "<div>- 来源: https://example.org/docs/guide</div></div>"
+        );
+        let rendered = render_stage2_tiles(
+            9,
+            SandboxStatus::Enforced,
+            html,
+            720,
+            1000,
+            PixelFormat::Bgra8,
+            false,
+        );
+        assert!(
+            rendered
+                .result
+                .text_boxes
+                .iter()
+                .any(|tb| tb.text.contains("示例简报标题"))
+        );
+        assert!(
+            rendered
+                .result
+                .links
+                .iter()
+                .any(|l| l.href == "https://example.org/docs/guide")
+        );
     }
 }

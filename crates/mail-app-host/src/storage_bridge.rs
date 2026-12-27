@@ -78,7 +78,9 @@ use mail_security::scanner::{
     AttachmentScanReport, EngineProbeStatus, ScannerConfig, probe_engine_status,
     run_eicar_self_test, scan_attachment_bytes,
 };
-use mail_storage::blob_store::{BlobKind, EncryptedBlobStore};
+pub use mail_storage::blob_store::{
+    BlobGcStats, BlobKind, BlobStorageStats, EncryptedBlobStore, LegacyMigrationBatchReport,
+};
 use mail_storage::credentials::StoredAccountSecret;
 use mail_storage::crypto::{Argon2Params, DerivedKeyBundle, KeyVault, SecretKey, VaultMetaStatus};
 use mail_storage::db::MailDatabase;
@@ -154,6 +156,7 @@ pub struct LocalMailVault {
     master_key: Arc<SecretKey>,
     db_key: Arc<SecretKey>,
     blob_key: Arc<SecretKey>,
+    blob_db_key: Arc<SecretKey>,
     oauth_key: Arc<SecretKey>,
     decode_sem: Arc<DecodeByteSemaphore>,
     policy: EnterprisePolicy,
@@ -290,13 +293,15 @@ impl LocalMailVault {
         let db_path = data_dir.join("tmail.db");
         let blobs_dir = data_dir.join("blobs");
         let db = MailDatabase::open_encrypted(&db_path, &keys.db_key)?;
-        let blobs = EncryptedBlobStore::new(
+        let blobs = EncryptedBlobStore::new_tiered(
             &blobs_dir,
             SecretKey::from_bytes(*keys.blob_key.as_bytes()),
+            SecretKey::from_bytes(*keys.blob_db_key.as_bytes()),
         )?;
         let master_key = Arc::new(SecretKey::from_bytes(*keys.master_key.as_bytes()));
         let db_key = Arc::new(SecretKey::from_bytes(*keys.db_key.as_bytes()));
         let blob_key = Arc::new(SecretKey::from_bytes(*keys.blob_key.as_bytes()));
+        let blob_db_key = Arc::new(SecretKey::from_bytes(*keys.blob_db_key.as_bytes()));
         let oauth_key = Arc::new(SecretKey::from_bytes(*keys.oauth_key.as_bytes()));
 
         if db.list_accounts()?.is_empty() && !db.is_vault_initialized()? {
@@ -321,6 +326,7 @@ impl LocalMailVault {
             master_key,
             db_key,
             blob_key,
+            blob_db_key,
             oauth_key,
             decode_sem: Arc::new(DecodeByteSemaphore::new(GLOBAL_DECODE_BYTE_BUDGET)),
             policy,
@@ -420,9 +426,10 @@ impl LocalMailVault {
     /// avoiding holding `self.inner` across blocking TLS/IMAP/SMTP/OAuth2 operations.
     fn open_bg_vault(&self) -> Result<(MailDatabase, EncryptedBlobStore), String> {
         let db = MailDatabase::open_encrypted(&self.db_path, &self.db_key)?;
-        let blobs = EncryptedBlobStore::new(
+        let blobs = EncryptedBlobStore::new_tiered(
             &self.blobs_dir,
             SecretKey::from_bytes(*self.blob_key.as_bytes()),
+            SecretKey::from_bytes(*self.blob_db_key.as_bytes()),
         )?;
         Ok((db, blobs))
     }
@@ -1204,18 +1211,20 @@ impl LocalMailVault {
             .update_account_profile(account_id, label, color_index)
     }
 
-    /// Transactionally deletes an account, FTS5 entries, dependent rows, and encrypted disk blobs.
+    /// Transactionally deletes an account, FTS5 entries, dependent rows,
+    /// its per-account small-blob DB (`O(1)`), and any remaining large/legacy disk blobs.
     pub fn delete_account_permanently(&self, account_id: &str) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let purged = guard.db.delete_account_cascade(account_id)?;
+        let _ = guard.blobs.delete_account_store(account_id);
         for uuid in &purged.raw_mail_uuids {
-            let _ = guard.blobs.delete_blob(BlobKind::RawMessage, uuid);
+            let _ = guard.blobs.delete_blob(None, BlobKind::RawMessage, uuid);
         }
         for uuid in &purged.attachment_uuids {
-            let _ = guard.blobs.delete_blob(BlobKind::Attachment, uuid);
+            let _ = guard.blobs.delete_blob(None, BlobKind::Attachment, uuid);
         }
         for uuid in &purged.draft_uuids {
-            let _ = guard.blobs.delete_blob(BlobKind::Draft, uuid);
+            let _ = guard.blobs.delete_blob(None, BlobKind::Draft, uuid);
         }
         Ok(purged.deleted_messages)
     }
@@ -1228,15 +1237,26 @@ impl LocalMailVault {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let purged = guard.db.purge_messages_permanently(message_ids)?;
         let mut blobs_removed = 0usize;
-        for uuid in &purged.raw_mail_uuids {
-            if guard.blobs.delete_blob(BlobKind::RawMessage, uuid).is_ok() {
+        for (acct_id, uuid) in &purged.raw_mail_uuids {
+            if guard
+                .blobs
+                .delete_blob(Some(acct_id.as_str()), BlobKind::RawMessage, uuid)
+                .is_ok()
+            {
                 blobs_removed += 1;
             }
         }
-        for uuid in &purged.attachment_uuids {
-            if guard.blobs.delete_blob(BlobKind::Attachment, uuid).is_ok() {
+        for (acct_id, uuid) in &purged.attachment_uuids {
+            if guard
+                .blobs
+                .delete_blob(Some(acct_id.as_str()), BlobKind::Attachment, uuid)
+                .is_ok()
+            {
                 blobs_removed += 1;
             }
+        }
+        if blobs_removed >= 20 {
+            let _ = guard.blobs.incremental_vacuum_all(128);
         }
         Ok((purged.purged_messages, blobs_removed))
     }
@@ -1250,15 +1270,26 @@ impl LocalMailVault {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let purged = guard.db.purge_folder_messages(account_id, folder_id)?;
         let mut blobs_removed = 0usize;
-        for uuid in &purged.raw_mail_uuids {
-            if guard.blobs.delete_blob(BlobKind::RawMessage, uuid).is_ok() {
+        for (acct_id, uuid) in &purged.raw_mail_uuids {
+            if guard
+                .blobs
+                .delete_blob(Some(acct_id.as_str()), BlobKind::RawMessage, uuid)
+                .is_ok()
+            {
                 blobs_removed += 1;
             }
         }
-        for uuid in &purged.attachment_uuids {
-            if guard.blobs.delete_blob(BlobKind::Attachment, uuid).is_ok() {
+        for (acct_id, uuid) in &purged.attachment_uuids {
+            if guard
+                .blobs
+                .delete_blob(Some(acct_id.as_str()), BlobKind::Attachment, uuid)
+                .is_ok()
+            {
                 blobs_removed += 1;
             }
+        }
+        if blobs_removed >= 20 {
+            let _ = guard.blobs.incremental_vacuum_all(128);
         }
         Ok((purged.purged_messages, blobs_removed))
     }
@@ -1338,6 +1369,7 @@ impl LocalMailVault {
         };
         summary.target_folder_id = folder.id.clone();
 
+        let mut staged = Vec::new();
         for (idx, item) in items.into_iter().enumerate() {
             let meta = mail_protocol::import::parse_import_meta(&item.raw_eml);
             let digest = mail_security::scanner::sha256_hex(&item.raw_eml);
@@ -1354,64 +1386,77 @@ impl LocalMailVault {
                 summary.skipped_duplicates += 1;
                 continue;
             }
-            let blob_uuid = match bg_blobs.put_blob(&account_id, BlobKind::RawMessage, &item.raw_eml)
-            {
-                Ok(r) => r.uuid,
+            staged.push((idx, item, meta, digest, dedup_id));
+        }
+
+        // Write blobs in batches of 200 inside one SQLCipher transaction per batch.
+        for chunk in staged.chunks(200) {
+            let batch_inputs: Vec<(BlobKind, &[u8])> = chunk
+                .iter()
+                .map(|(_, item, _, _, _)| (BlobKind::RawMessage, item.raw_eml.as_slice()))
+                .collect();
+            let receipts = match bg_blobs.put_blobs_batch(&account_id, &batch_inputs) {
+                Ok(r) => r,
                 Err(e) => {
+                    for (_, item, _, _, _) in chunk {
+                        summary.failed += 1;
+                        if summary.errors_sample.len() < 5 {
+                            summary.errors_sample.push(format!("{}: {e}", item.source_label));
+                        }
+                    }
+                    continue;
+                }
+            };
+            for ((idx, item, meta, digest, dedup_id), receipt) in chunk.iter().zip(receipts) {
+                let msg_id = format!("imp-{}-{idx}", &digest[..12]);
+                let date_label = meta
+                    .date_header
+                    .as_deref()
+                    .map(|d| d.chars().take(16).collect::<String>())
+                    .unwrap_or_else(|| "Imported".to_owned());
+                let msg = MessageRecord {
+                    id: msg_id.clone(),
+                    account_id: account_id.clone(),
+                    folder_id: folder.id.clone(),
+                    uid: None,
+                    gm_msgid: None,
+                    gm_thrid: None,
+                    message_id: Some(dedup_id.clone()),
+                    in_reply_to: meta.in_reply_to.clone(),
+                    references_header: meta.references_header.clone(),
+                    thread_id: msg_id.clone(),
+                    subject: meta.subject.clone(),
+                    sender_name: meta.sender_name.clone(),
+                    sender_address: meta.sender_address.clone(),
+                    recipients_json: serde_json::to_string(&meta.recipients)
+                        .unwrap_or_else(|_| "[]".to_owned()),
+                    date_epoch_ms: now_ms.saturating_sub(*idx as i64),
+                    time_label: date_label,
+                    date_group: "Imported".to_owned(),
+                    preview: meta.preview.clone(),
+                    tags_json: "[]".to_owned(),
+                    spf_pass: false,
+                    dkim_pass: false,
+                    dmarc_pass: false,
+                    unread: !item.is_read_hint.unwrap_or(true),
+                    starred: item.is_starred_hint.unwrap_or(false),
+                    has_attachments: meta.has_attachments,
+                    phishing_warning: false,
+                    scan_state: None,
+                    mime_plan_version: 0,
+                    mime_plan_json: None,
+                    raw_blob_uuid: Some(receipt.uuid),
+                    reparse_version: 0,
+                };
+                if let Err(e) = bg_db.upsert_message(&msg, &meta.preview) {
                     summary.failed += 1;
                     if summary.errors_sample.len() < 5 {
                         summary.errors_sample.push(format!("{}: {e}", item.source_label));
                     }
                     continue;
                 }
-            };
-            let msg_id = format!("imp-{}-{idx}", &digest[..12]);
-            let date_label = meta
-                .date_header
-                .as_deref()
-                .map(|d| d.chars().take(16).collect::<String>())
-                .unwrap_or_else(|| "Imported".to_owned());
-            let msg = MessageRecord {
-                id: msg_id.clone(),
-                account_id: account_id.clone(),
-                folder_id: folder.id.clone(),
-                uid: None,
-                gm_msgid: None,
-                gm_thrid: None,
-                message_id: Some(dedup_id.clone()),
-                in_reply_to: meta.in_reply_to,
-                references_header: meta.references_header,
-                thread_id: msg_id.clone(),
-                subject: meta.subject,
-                sender_name: meta.sender_name,
-                sender_address: meta.sender_address,
-                recipients_json: serde_json::to_string(&meta.recipients).unwrap_or_else(|_| "[]".to_owned()),
-                date_epoch_ms: now_ms.saturating_sub(idx as i64),
-                time_label: date_label,
-                date_group: "Imported".to_owned(),
-                preview: meta.preview.clone(),
-                tags_json: "[]".to_owned(),
-                spf_pass: false,
-                dkim_pass: false,
-                dmarc_pass: false,
-                unread: !item.is_read_hint.unwrap_or(true),
-                starred: item.is_starred_hint.unwrap_or(false),
-                has_attachments: meta.has_attachments,
-                phishing_warning: false,
-                scan_state: None,
-                mime_plan_version: 0,
-                mime_plan_json: None,
-                raw_blob_uuid: Some(blob_uuid),
-                reparse_version: 0,
-            };
-            if let Err(e) = bg_db.upsert_message(&msg, &meta.preview) {
-                summary.failed += 1;
-                if summary.errors_sample.len() < 5 {
-                    summary.errors_sample.push(format!("{}: {e}", item.source_label));
-                }
-                continue;
+                summary.imported += 1;
             }
-            summary.imported += 1;
         }
         Ok(summary)
     }
@@ -2037,7 +2082,7 @@ impl LocalMailVault {
         let Some(blob_uuid) = guard.db.delete_quarantined_attachment(attachment_id)? else {
             return Ok(false);
         };
-        let _ = guard.blobs.delete_blob(BlobKind::Quarantine, &blob_uuid);
+        let _ = guard.blobs.delete_blob(None, BlobKind::Quarantine, &blob_uuid);
         Ok(true)
     }
 
@@ -2324,7 +2369,9 @@ impl LocalMailVault {
                 .blobs
                 .put_blob(&account_id, BlobKind::Quarantine, &bytes)?;
             if let Some(old_uuid) = att.blob_uuid.as_deref() {
-                let _ = guard.blobs.delete_blob(BlobKind::Attachment, old_uuid);
+                let _ = guard
+                    .blobs
+                    .delete_blob(Some(&account_id), BlobKind::Attachment, old_uuid);
             }
             final_blob_uuid = Some(q_receipt.uuid);
         }
@@ -3004,7 +3051,9 @@ impl LocalMailVault {
         if let Ok(existing) = guard.db.list_drafts(Some(account_id)) {
             if let Some(prev) = existing.into_iter().find(|d| d.id == id) {
                 if let Some(old_uuid) = prev.body_blob_uuid {
-                    let _ = guard.blobs.delete_blob(BlobKind::Draft, &old_uuid);
+                    let _ = guard
+                        .blobs
+                        .delete_blob(Some(account_id), BlobKind::Draft, &old_uuid);
                 }
             }
         }
@@ -3052,8 +3101,10 @@ impl LocalMailVault {
 
     pub fn delete_draft(&self, draft_id: &str) -> Result<(), String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(blob_uuid) = guard.db.delete_draft(draft_id)? {
-            let _ = guard.blobs.delete_blob(BlobKind::Draft, &blob_uuid);
+        if let Some((acct_id, blob_uuid)) = guard.db.delete_draft(draft_id)? {
+            let _ = guard
+                .blobs
+                .delete_blob(Some(&acct_id), BlobKind::Draft, &blob_uuid);
         }
         Ok(())
     }
@@ -3297,8 +3348,10 @@ impl LocalMailVault {
         };
 
         if let Some(did) = draft_id.filter(|s| !s.trim().is_empty()) {
-            if let Some(old_uuid) = guard.db.delete_draft(did)? {
-                let _ = guard.blobs.delete_blob(BlobKind::Draft, &old_uuid);
+            if let Some((acct_id, old_uuid)) = guard.db.delete_draft(did)? {
+                let _ = guard
+                    .blobs
+                    .delete_blob(Some(&acct_id), BlobKind::Draft, &old_uuid);
             }
         }
         Ok(rec)
@@ -3687,8 +3740,87 @@ impl LocalMailVault {
     }
 
     pub fn reclaim_idle_memory_now(&self) -> Result<bool, String> {
+        let _ = self.incremental_vacuum_blobs(64);
         self.shrink_db_memory()?;
         Ok(reclaim_idle_heap())
+    }
+
+    pub fn blob_storage_stats(&self) -> BlobStorageStats {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.blobs.storage_stats()
+    }
+
+    pub fn incremental_vacuum_blobs(&self, pages_per_db: u32) -> Result<usize, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.blobs.incremental_vacuum_all(pages_per_db)
+    }
+
+    /// Runs one main-DB-driven legacy flat `.bin` migration batch (up to `max_batch`).
+    /// When no live legacy files remain, removes truly orphaned flat `.bin` files.
+    pub fn migrate_legacy_blobs_step(
+        &self,
+        max_batch: usize,
+    ) -> Result<LegacyMigrationBatchReport, String> {
+        let (refs, blobs) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let refs = guard.db.list_all_live_blob_refs()?;
+            (
+                refs,
+                EncryptedBlobStore::new_tiered(
+                    &self.blobs_dir,
+                    SecretKey::from_bytes(*self.blob_key.as_bytes()),
+                    SecretKey::from_bytes(*self.blob_db_key.as_bytes()),
+                )?,
+            )
+        };
+        let mut report = blobs.migrate_legacy_refs_batch(&refs, max_batch)?;
+        if report.processed < max_batch && report.remaining_legacy_files > 0 {
+            let live_uuids: std::collections::HashSet<String> =
+                refs.iter().map(|r| r.uuid.clone()).collect();
+            report.orphans_removed = blobs.cleanup_orphan_legacy_files(&live_uuids)?;
+            report.remaining_legacy_files = blobs.storage_stats().legacy_flat_file_count;
+        }
+        Ok(report)
+    }
+
+    /// Scans all account small-blob databases for unreferenced orphan rows, deletes them,
+    /// cleans orphan legacy flat `.bin` files, and runs `incremental_vacuum` on each DB.
+    pub fn gc_and_vacuum_all_blobs(&self, vacuum_pages: u32) -> Result<BlobGcStats, String> {
+        let (refs, accounts, blobs) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let refs = guard.db.list_all_live_blob_refs()?;
+            let accounts = guard.db.list_accounts()?;
+            (
+                refs,
+                accounts,
+                EncryptedBlobStore::new_tiered(
+                    &self.blobs_dir,
+                    SecretKey::from_bytes(*self.blob_key.as_bytes()),
+                    SecretKey::from_bytes(*self.blob_db_key.as_bytes()),
+                )?,
+            )
+        };
+        let mut total = BlobGcStats::default();
+        let mut by_acct: std::collections::HashMap<String, std::collections::HashSet<(u8, String)>> =
+            std::collections::HashMap::new();
+        let mut all_live_uuids = std::collections::HashSet::new();
+        for r in refs {
+            all_live_uuids.insert(r.uuid.clone());
+            by_acct
+                .entry(r.account_id)
+                .or_default()
+                .insert((r.kind_tag, r.uuid));
+        }
+        for acct in accounts {
+            let live_set = by_acct.remove(&acct.id).unwrap_or_default();
+            let stats = blobs.gc_and_vacuum_account(&acct.id, &live_set, vacuum_pages)?;
+            total.orphan_rows_deleted += stats.orphan_rows_deleted;
+            total.bytes_before = total.bytes_before.saturating_add(stats.bytes_before);
+            total.bytes_after = total.bytes_after.saturating_add(stats.bytes_after);
+        }
+        let orphan_files = blobs.cleanup_orphan_legacy_files(&all_live_uuids)?;
+        total.orphan_rows_deleted += orphan_files;
+        Ok(total)
     }
 }
 
@@ -5520,6 +5652,90 @@ mod tests {
 
         // Zero network egress ledger entries generated by PIM operations.
         assert!(vault.recent_ledger_entries(20).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiered_blob_batch_import_refs_gc_and_account_drop_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("tmail-tiered-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault =
+            LocalMailVault::open_with_backend(dir.clone(), MemoryKeyring::new(true), None).unwrap();
+
+        // Import a folder with 25 EML files -> must store inside 1 acct_*.db, zero flat .bin files.
+        let eml_dir = dir.join("import_eml");
+        std::fs::create_dir_all(&eml_dir).unwrap();
+        for i in 0..25 {
+            let eml = format!(
+                "From: sender{i}@example.invalid\r\nTo: me@example.invalid\r\nMessage-ID: <batch-{i}@example.invalid>\r\nSubject: Batch {i}\r\n\r\n{}",
+                "Tiered encrypted storage body! ".repeat(40)
+            );
+            std::fs::write(eml_dir.join(format!("m{i}.eml")), eml).unwrap();
+        }
+        let target_acct = vault.list_accounts().unwrap()[0].id.clone();
+        let imp = vault
+            .import_mail_from_path(&eml_dir, Some(&target_acct), "ImportedBatch")
+            .unwrap();
+        assert_eq!(imp.imported, 25);
+
+        let total_accts = vault.list_accounts().unwrap().len();
+        let stats = vault.blob_storage_stats();
+        assert_eq!(stats.account_db_count, total_accts);
+        assert_eq!(stats.legacy_flat_file_count, 0);
+        assert_eq!(stats.bucketed_file_count, 0);
+
+        // Save a draft and verify live refs include it and draft deletion frees cleanly.
+        let draft = vault
+            .save_encrypted_draft(
+                None,
+                &target_acct,
+                None,
+                None,
+                None,
+                &["dest@example.invalid".to_owned()],
+                &[],
+                &[],
+                "Tiered Draft",
+                mail_core::domain::ComposeBodyMode::PlainText,
+                "Draft body inside tiered SQLCipher blobdb",
+                &[],
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            vault.load_draft_body(&draft).unwrap(),
+            "Draft body inside tiered SQLCipher blobdb"
+        );
+        let refs = vault
+            .inner
+            .lock()
+            .unwrap()
+            .db
+            .list_all_live_blob_refs()
+            .unwrap();
+        assert!(refs.iter().any(|r| r.kind_tag == BlobKind::Draft.tag_id()
+            && r.uuid == draft.body_blob_uuid.as_deref().unwrap()));
+        vault.delete_draft(&draft.id).unwrap();
+
+        // Purge imported messages and run GC + vacuum.
+        let imported_ids: Vec<String> = vault
+            .search_messages(Some(&target_acct), Some(&imp.target_folder_id), "", 50)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(imported_ids.len(), 25);
+        let (purged_msgs, purged_blobs) = vault.purge_messages_permanently(&imported_ids).unwrap();
+        assert_eq!(purged_msgs, 25);
+        assert!(purged_blobs >= 25);
+        let gc = vault.gc_and_vacuum_all_blobs(128).unwrap();
+        assert_eq!(gc.orphan_rows_deleted, 0);
+
+        // Deleting account drops its acct_*.db immediately.
+        let _ = vault.delete_account_permanently(&target_acct).unwrap();
+        assert_eq!(vault.blob_storage_stats().account_db_count, total_accts - 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

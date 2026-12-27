@@ -34,7 +34,7 @@
   - **Windows**：AppContainer + 受限 Job Object + 显式句柄继承白名单。
   - **Fail-Closed 机制**：若宿主机无法强制启用沙箱，立即拒绝 HTML / PDF 渲染并安全降级至阶段 1 纯文本逃生舱。
 - **CPU 瓦片安全渲染管线（Blitz + Vello CPU）**：严格白名单清洗 HTML / CSS（禁用 JavaScript、`<iframe>`、`<svg>` 执行与覆盖层定位），光栅化为 `512 px` 位图瓦片；文本选区与 `Ctrl+F` 页内查找均在主进程 UI 叠层绘制，不触发瓦片重绘。
-- **本地加密保险库**：SQLCipher 4 数据库 + 加密 Blob 存储，支持操作系统钥匙串（Windows DPAPI / Linux Secret Service）或 Argon2id（`64 MiB`）主密码保护，密钥经 HKDF-SHA256 域分离并全程 `Zeroizing` 擦除。
+- **本地加密保险库**：SQLCipher 4 加密库（元数据主库 + 按账户分级小对象库，结合 `flate2` 压缩 `TMBL2` AEAD 帧与 256 路两级大文件分桶），支持操作系统钥匙串（Windows DPAPI / Linux Secret Service）或 Argon2id（`64 MiB`）主密码保护，密钥经 HKDF-SHA256 域分离并全程 `Zeroizing` 擦除。
 - **防 DNS 重绑定隐私图片代理**：默认拦截所有远程图片。仅当用户单次放行或加入 `(发件人, 图片源)` 复合白名单时，主进程隐私代理剥离 `Cookie`/`Referer`/`Authorization` 与追踪参数、每跳解析并拒绝私网/回环/CGNAT/元数据 IP、固定已校验 IP 建连，并重编码为纯被动 PNG 后送入渲染器。
 - **诚实附件扫描与防钓鱼保护**：
   - 链接悬停真链气泡（剥离 `user:pass@`、高亮 eTLD+1、同形字域名强制显示 Punycode）+ 点击二次确认框。
@@ -68,7 +68,7 @@
 | `apps/content-worker` | 零网络、零写入的 OS 沙箱 Worker（MIME/HTML/PDF 解析与 CPU 瓦片光栅化） |
 | `apps/desktop-iced` | 纯 CPU 软件渲染备选前端（当前处于搁置状态，默认不随发行包打包） |
 | `crates/mail-core` | 领域模型、设计令牌、IPC 协议、JWZ 线索、快捷键、双语 `UiLanguage` 与日历算法 |
-| `crates/mail-storage` | SQLCipher 4 加密库、中文 FTS5 搜索、AEAD 加密 Blob 存储与凭据密封 |
+| `crates/mail-storage` | SQLCipher 4 加密库（元数据 + 分级小对象库）、中文 FTS5 搜索、`TMBL2` 压缩 AEAD Blob 存储与凭据密封 |
 | `crates/mail-protocol` | IMAP/SMTP/JMAP、OAuth2 PKCE、DoH/DoT/代理传输、隐私远图代理、DKIM/Auth-Results、导入器与签名更新器 |
 | `crates/mail-renderer` | 流式 HTML 预扫描、`ammonia` + `cssparser` 清洗、Blitz 排版与 Vello CPU 渲染、PDF 预览 |
 | `crates/mail-security` | OpenPGP、S/MIME 4.0、钓鱼启发式、压缩包/宏守卫、本地贝叶斯反垃圾与杀毒引擎适配 |

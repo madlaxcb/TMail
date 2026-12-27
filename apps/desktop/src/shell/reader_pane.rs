@@ -14,8 +14,9 @@ use crate::security_center::SecurityCenterTab;
 use crate::shell::ActiveTab;
 use crate::theme::TmailPalette;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder as _, px,
+    AnyElement, ClipboardItem, Context, Div, HighlightStyle, InteractiveElement, InteractiveText,
+    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled, StyledText,
+    UnderlineStyle, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::Input;
@@ -2661,23 +2662,62 @@ impl TmailShell {
                         .flex_wrap()
                         .gap(p.sp(6.0));
                     for (idx, link) in missing_geom_links {
-                        let link_clone = link.clone();
+                        let link_hover = link.clone();
+                        let link_click = link.clone();
+                        let collapsed_text: String = link
+                            .display_text
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let chip_text = if collapsed_text.is_empty() {
+                            let insp =
+                                mail_security::url_guard::inspect_outbound_link(&link.href, "");
+                            if !insp.host_display.is_empty() {
+                                insp.host_display
+                            } else {
+                                insp.safe_display_url
+                            }
+                        } else {
+                            collapsed_text
+                        };
                         links_bar = links_bar.child(
                             div()
                                 .id(("link-hit-fallback", idx))
-                                .px(p.sp(6.0))
-                                .py(p.sp(2.0))
+                                .max_w(p.sp(320.0))
+                                .px(p.sp(8.0))
+                                .py(p.sp(3.0))
                                 .rounded(p.r_sm)
                                 .bg(p.subtle_fill)
+                                .border_1()
+                                .border_color(p.border_subtle)
                                 .text_size(p.sp(11.0))
                                 .text_color(p.accent)
+                                .truncate()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.hovered_link = Some(link_clone.clone());
-                                    this.confirm_link_target = Some(link_clone.clone());
+                                .hover(|s| s.bg(p.accent_subtle).border_color(p.accent))
+                                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.hovered_link = Some(link_hover.clone());
+                                    } else if this
+                                        .hovered_link
+                                        .as_ref()
+                                        .is_some_and(|h| h.href == link_hover.href)
+                                    {
+                                        this.hovered_link = None;
+                                    }
                                     cx.notify();
                                 }))
-                                .child(format!("Link #{}: {}", idx + 1, link.display_text)),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.hovered_link = Some(link_click.clone());
+                                    this.confirm_link_target = Some(link_click.clone());
+                                    cx.notify();
+                                }))
+                                .child(format!(
+                                    "{} #{}: {}",
+                                    tr(lang, "Link", "链接"),
+                                    idx + 1,
+                                    chip_text
+                                )),
                         );
                     }
                     paper_card = paper_card.child(links_bar);
@@ -2710,10 +2750,10 @@ impl TmailShell {
                                 .text_size(p.sp(11.5))
                                 .text_color(ifg)
                                 .child(tr(
-    lang,
-    "Stage 1 plain text preview · Rendering HTML in isolated sandbox…",
-    "第一阶段纯文本预览 · 正在隔离沙箱中渲染 HTML…",
-)),
+                                    lang,
+                                    "Stage 1 plain text preview · Rendering HTML in isolated sandbox…",
+                                    "第一阶段纯文本预览 · 正在隔离沙箱中渲染 HTML…",
+                                )),
                         )
                         .when(over_3s, |d| {
                             d.child(
@@ -2735,13 +2775,252 @@ impl TmailShell {
                         }),
                 );
             }
-            paper_card = paper_card.child(
-                div()
-                    .text_size(p.sp(13.5))
-                    .line_height(p.sp(21.0))
-                    .text_color(p.text_primary)
-                    .child(body_text),
-            );
+
+            let plain_lines: Vec<String> = split_plain_text_lines_bounded(&body_text, 4000);
+            let sel_range = self
+                .selected_text_box_range
+                .map(|(a, b)| (a.min(b), a.max(b)));
+            let selected_plain_preview = sel_range
+                .map(|(lo, hi)| {
+                    plain_lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| *idx >= lo && *idx <= hi)
+                        .map(|(_, l)| l.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            if !selected_plain_preview.trim().is_empty() {
+                let copy_txt = selected_plain_preview.clone();
+                let one_line_preview: String = selected_plain_preview
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                paper_card = paper_card.child(
+                    div()
+                        .px(p.sp(10.0))
+                        .py(p.sp(5.0))
+                        .rounded(p.r_md)
+                        .bg(p.selected)
+                        .border_1()
+                        .border_color(p.accent)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(p.sp(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(p.sp(11.5))
+                                .text_color(p.text_primary)
+                                .child(format!(
+                                    "{}: {}",
+                                    tr(lang, "Selected", "已选中"),
+                                    one_line_preview
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(p.sp(6.0))
+                                .child(
+                                    div()
+                                        .id("btn-copy-selected-plain")
+                                        .px(p.sp(8.0))
+                                        .py(p.sp(2.0))
+                                        .rounded(p.r_sm)
+                                        .bg(p.accent)
+                                        .text_size(p.sp(11.0))
+                                        .text_color(p.text_on_accent)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_txt.clone(),
+                                            ));
+                                            this.status_note = tr(
+                                                this.settings.language,
+                                                "Copied selected text to clipboard",
+                                                "已复制选中文本到剪贴板",
+                                            )
+                                            .to_owned();
+                                            cx.notify();
+                                        }))
+                                        .child(tr(lang, "Copy (Ctrl+C)", "复制 (Ctrl+C)")),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-clear-selected-plain")
+                                        .px(p.sp(6.0))
+                                        .py(p.sp(2.0))
+                                        .rounded(p.r_sm)
+                                        .bg(p.subtle_fill)
+                                        .text_size(p.sp(11.0))
+                                        .text_color(p.text_secondary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_text_box_range = None;
+                                            this.selecting_text_boxes = false;
+                                            cx.notify();
+                                        }))
+                                        .child(tr(lang, "Clear", "清除")),
+                                ),
+                        ),
+                );
+            }
+
+            let sel_bg = p.accent_subtle;
+            let (find_bg, _, _) = p.badge_colors(BadgeTone::Warning);
+            let link_style = HighlightStyle {
+                color: Some(p.accent),
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(p.accent),
+                    wavy: false,
+                }),
+                ..Default::default()
+            };
+            let mut plain_col = div()
+                .id("plain-text-body-col")
+                .w_full()
+                .flex()
+                .flex_col()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.selecting_text_boxes {
+                            this.selecting_text_boxes = false;
+                            cx.notify();
+                        }
+                    }),
+                );
+
+            for (line_idx, line) in plain_lines.into_iter().enumerate() {
+                let is_selected = sel_range.is_some_and(|(lo, hi)| line_idx >= lo && line_idx <= hi);
+                let is_find_match = !find_q_lower.is_empty()
+                    && line.to_ascii_lowercase().contains(&find_q_lower);
+                if line.is_empty() {
+                    plain_col = plain_col.child(
+                        div()
+                            .id(("plain-line-empty", line_idx))
+                            .w_full()
+                            .h(p.sp(12.0))
+                            .when(is_selected, |d| d.bg(sel_bg)),
+                    );
+                    continue;
+                }
+                let url_ranges = extract_plain_text_url_ranges(&line);
+                let line_el: AnyElement = if url_ranges.is_empty() {
+                    div()
+                        .w_full()
+                        .text_size(p.sp(13.5))
+                        .line_height(p.sp(21.0))
+                        .text_color(p.text_primary)
+                        .child(line)
+                        .into_any_element()
+                } else {
+                    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = url_ranges
+                        .iter()
+                        .map(|(r, _)| (r.clone(), link_style))
+                        .collect();
+                    let click_ranges: Vec<std::ops::Range<usize>> =
+                        url_ranges.iter().map(|(r, _)| r.clone()).collect();
+                    let urls_for_hover: Vec<(std::ops::Range<usize>, String)> = url_ranges.clone();
+                    let urls_for_click: Vec<String> =
+                        url_ranges.into_iter().map(|(_, u)| u).collect();
+                    let sw_hover = cx.entity().downgrade();
+                    let sw_click = cx.entity().downgrade();
+                    let styled = StyledText::new(line).with_highlights(highlights);
+                    div()
+                        .w_full()
+                        .text_size(p.sp(13.5))
+                        .line_height(p.sp(21.0))
+                        .text_color(p.text_primary)
+                        .child(
+                            InteractiveText::new(("plain-line-text", line_idx), styled)
+                                .on_hover(move |char_idx, _event, _window, cx| {
+                                    let hit = char_idx.and_then(|ci| {
+                                        urls_for_hover
+                                            .iter()
+                                            .find(|(r, _)| r.contains(&ci))
+                                            .map(|(_, u)| u.clone())
+                                    });
+                                    let _ = sw_hover.update(cx, |this, cx| {
+                                        if let Some(href) = hit {
+                                            let already = this
+                                                .hovered_link
+                                                .as_ref()
+                                                .is_some_and(|h| h.href == href);
+                                            if !already {
+                                                this.hovered_link =
+                                                    Some(plain_url_link_target(href));
+                                                cx.notify();
+                                            }
+                                        } else if this.hovered_link.as_ref().is_some_and(|h| {
+                                            urls_for_hover.iter().any(|(_, u)| u == &h.href)
+                                        }) {
+                                            this.hovered_link = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_click(click_ranges, move |range_idx, _window, cx| {
+                                    if let Some(href) = urls_for_click.get(range_idx).cloned() {
+                                        let target = plain_url_link_target(href);
+                                        let _ = sw_click.update(cx, |this, cx| {
+                                            this.selecting_text_boxes = false;
+                                            this.hovered_link = Some(target.clone());
+                                            this.confirm_link_target = Some(target);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .into_any_element()
+                };
+
+                plain_col = plain_col.child(
+                    div()
+                        .id(("plain-line-row", line_idx))
+                        .w_full()
+                        .px(p.sp(3.0))
+                        .rounded(p.r_sm)
+                        .cursor_text()
+                        .when(is_selected, |d| d.bg(sel_bg))
+                        .when(!is_selected && is_find_match, |d| d.bg(find_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.focus_region = FocusRegion::ReaderPane;
+                                this.selecting_text_boxes = true;
+                                this.selected_text_box_range = Some((line_idx, line_idx));
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            if this.selecting_text_boxes {
+                                if let Some((anchor, prev)) = this.selected_text_box_range {
+                                    if prev != line_idx {
+                                        this.selected_text_box_range = Some((anchor, line_idx));
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.selecting_text_boxes = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(line_el),
+                );
+            }
+
+            paper_card = paper_card.child(plain_col);
         }
 
         let layer7_reply = div()
@@ -3276,5 +3555,113 @@ impl TmailShell {
                 )
             })
             .into_any_element()
+    }
+}
+
+pub(crate) fn split_plain_text_lines_bounded(text: &str, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut iter = text.split('\n');
+    for raw in iter.by_ref().take(max_lines) {
+        lines.push(raw.trim_end_matches('\r').to_owned());
+    }
+    let rest: Vec<&str> = iter.collect();
+    if !rest.is_empty() {
+        lines.push(rest.join("\n"));
+    }
+    lines
+}
+
+pub(crate) fn extract_plain_text_url_ranges(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let next_pos = ["https://", "http://", "mailto:"]
+            .iter()
+            .filter_map(|scheme| rest.find(scheme).map(|p| (p, *scheme)))
+            .min_by_key(|(p, _)| *p);
+        let Some((rel_pos, scheme)) = next_pos else {
+            break;
+        };
+        let start = offset + rel_pos;
+        let candidate = &text[start..];
+        let mut end_rel = candidate.len();
+        for (idx, ch) in candidate.char_indices() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '<' | '>'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '：'
+                        | '）'
+                        | '】'
+                        | '》'
+                        | '」'
+                        | '』'
+                )
+            {
+                end_rel = idx;
+                break;
+            }
+        }
+        let mut end = start + end_rel;
+        while end > start {
+            let slice = &text[start..end];
+            let Some(last) = slice.chars().last() else {
+                break;
+            };
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let url = &text[start..end];
+        if url.len() > scheme.len() + 2 {
+            out.push((start..end, url.to_owned()));
+        }
+        offset = (start + end_rel).max(start + scheme.len());
+    }
+    out
+}
+
+fn plain_url_link_target(href: String) -> mail_core::ipc::LinkHitTarget {
+    let insp = mail_security::url_guard::inspect_outbound_link(&href, &href);
+    mail_core::ipc::LinkHitTarget {
+        bounds: mail_core::ipc::NormalizedRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        },
+        display_text: href.clone(),
+        href,
+        text_host_mismatch: insp.text_host_mismatch,
+        is_homograph_punycode: insp.is_punycode,
+    }
+}
+
+#[cfg(test)]
+mod plain_text_tests {
+    use super::*;
+
+    #[test]
+    fn extract_plain_text_url_ranges_handles_cjk_and_query_params() {
+        let line = "- 来源: https://www.google.com/url?q=https://example.org/docs/guide&source=gmail&sa=E，以及 mailto:test@example.com。";
+        let ranges = extract_plain_text_url_ranges(line);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(
+            ranges[0].1,
+            "https://www.google.com/url?q=https://example.org/docs/guide&source=gmail&sa=E"
+        );
+        assert_eq!(&line[ranges[0].0.clone()], ranges[0].1);
+        assert_eq!(ranges[1].1, "mailto:test@example.com");
+        assert_eq!(&line[ranges[1].0.clone()], ranges[1].1);
     }
 }

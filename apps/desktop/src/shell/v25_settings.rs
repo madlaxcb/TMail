@@ -231,6 +231,198 @@ impl TmailShell {
         cx.notify();
     }
 
+    pub(crate) fn refresh_blob_storage_stats(&mut self, cx: &mut Context<Self>) {
+        self.storage_stats = self.vault.blob_storage_stats();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_legacy_blob_migration(&mut self, cx: &mut Context<Self>) {
+        let lang = self.settings.language;
+        if self.storage_migrating {
+            self.storage_migrate_pause
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.storage_note = Some((
+                BadgeTone::Info,
+                tr(
+                    lang,
+                    "Pausing migration after the current batch finishes...",
+                    "正在等待当前批次完成后暂停归并...",
+                )
+                .to_owned(),
+            ));
+            cx.notify();
+            return;
+        }
+        self.storage_migrating = true;
+        self.storage_migrate_pause
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.storage_note = Some((
+            BadgeTone::Info,
+            tr(
+                lang,
+                "Compacting legacy flat files into per-account SQLCipher stores...",
+                "正在将旧平铺碎文件归并至按账户 SQLCipher 小对象库...",
+            )
+            .to_owned(),
+        ));
+        cx.notify();
+
+        let vault = self.vault.clone();
+        let pause = std::sync::Arc::clone(&self.storage_migrate_pause);
+        cx.spawn(async move |this, cx| {
+            let mut total_db = 0usize;
+            let mut total_bucket = 0usize;
+            let mut total_orphans = 0usize;
+            let mut total_failed = 0usize;
+            let mut total_before = 0u64;
+            let mut total_after = 0u64;
+            let mut paused = false;
+            loop {
+                if pause.load(std::sync::atomic::Ordering::Relaxed) {
+                    paused = true;
+                    break;
+                }
+                let v = vault.clone();
+                let step = cx
+                    .background_executor()
+                    .spawn(async move { v.migrate_legacy_blobs_step(200) })
+                    .await;
+                let report = match step {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = this.update(cx, |shell, cx| {
+                            shell.storage_migrating = false;
+                            shell.storage_stats = shell.vault.blob_storage_stats();
+                            shell.storage_note = Some((BadgeTone::Danger, e));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                };
+                total_db += report.migrated_to_db;
+                total_bucket += report.moved_to_bucket;
+                total_orphans += report.orphans_removed;
+                total_failed += report.failed;
+                total_before = total_before.saturating_add(report.bytes_before);
+                total_after = total_after.saturating_add(report.bytes_after);
+
+                let remaining = report.remaining_legacy_files;
+                let done = report.processed == 0 || remaining == 0;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.storage_stats = shell.vault.blob_storage_stats();
+                    let lang = shell.settings.language;
+                    shell.storage_note = Some((
+                        BadgeTone::Info,
+                        if lang.is_zh() {
+                            format!(
+                                "归并进度：入库 {total_db} · 分桶 {total_bucket} · 孤儿清理 {total_orphans} · 剩余旧文件 {remaining}"
+                            )
+                        } else {
+                            format!(
+                                "Compacting: {total_db} in DB · {total_bucket} bucketed · {total_orphans} orphans cleaned · {remaining} left"
+                            )
+                        },
+                    ));
+                    cx.notify();
+                });
+                if done {
+                    break;
+                }
+            }
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.storage_migrating = false;
+                shell.storage_stats = shell.vault.blob_storage_stats();
+                let lang = shell.settings.language;
+                let tone = if total_failed > 0 {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Success
+                };
+                let before_mb = total_before as f64 / (1024.0 * 1024.0);
+                let after_mb = total_after as f64 / (1024.0 * 1024.0);
+                shell.storage_note = Some((
+                    tone,
+                    if paused {
+                        if lang.is_zh() {
+                            format!(
+                                "归并已暂停（可随时继续）：已入库 {total_db}、分桶 {total_bucket}、清理孤儿 {total_orphans}、失败 {total_failed}。"
+                            )
+                        } else {
+                            format!(
+                                "Compaction paused (resumable): {total_db} in DB, {total_bucket} bucketed, {total_orphans} orphans cleaned, {total_failed} failed."
+                            )
+                        }
+                    } else if lang.is_zh() {
+                        format!(
+                            "归并完成：入库 {total_db}、分桶 {total_bucket}、清理孤儿 {total_orphans}、失败 {total_failed}（对象体 {before_mb:.2} MiB -> {after_mb:.2} MiB）。"
+                        )
+                    } else {
+                        format!(
+                            "Compaction complete: {total_db} in DB, {total_bucket} bucketed, {total_orphans} orphans cleaned, {total_failed} failed ({before_mb:.2} MiB -> {after_mb:.2} MiB)."
+                        )
+                    },
+                ));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_blob_gc_and_vacuum(&mut self, cx: &mut Context<Self>) {
+        if self.storage_gc_busy || self.storage_migrating {
+            return;
+        }
+        self.storage_gc_busy = true;
+        let lang = self.settings.language;
+        self.storage_note = Some((
+            BadgeTone::Info,
+            tr(
+                lang,
+                "Scanning orphan blobs and shrinking SQLCipher pages...",
+                "正在扫描孤儿对象并执行增量页回收...",
+            )
+            .to_owned(),
+        ));
+        cx.notify();
+
+        let vault = self.vault.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { vault.gc_and_vacuum_all_blobs(512) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.storage_gc_busy = false;
+                shell.storage_stats = shell.vault.blob_storage_stats();
+                let lang = shell.settings.language;
+                shell.storage_note = Some(match res {
+                    Ok(stats) => {
+                        let b_mb = stats.bytes_before as f64 / (1024.0 * 1024.0);
+                        let a_mb = stats.bytes_after as f64 / (1024.0 * 1024.0);
+                        (
+                            BadgeTone::Success,
+                            if lang.is_zh() {
+                                format!(
+                                    "GC 与缩容完成：清理孤儿 {} 个（小对象库 {b_mb:.2} MiB -> {a_mb:.2} MiB）。",
+                                    stats.orphan_rows_deleted
+                                )
+                            } else {
+                                format!(
+                                    "GC & shrink complete: removed {} orphan(s) (DBs {b_mb:.2} MiB -> {a_mb:.2} MiB).",
+                                    stats.orphan_rows_deleted
+                                )
+                            },
+                        )
+                    }
+                    Err(e) => (BadgeTone::Danger, e),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn install_portable_clamav_clicked(&mut self, cx: &mut Context<Self>) {
         if self.clamav_busy {
             return;
@@ -1601,6 +1793,110 @@ impl TmailShell {
             );
         }
 
+        let fmt_mib = |b: u64| format!("{:.2} MiB", b as f64 / (1024.0 * 1024.0));
+        let st = &self.storage_stats;
+        let mut storage_body = div()
+            .flex()
+            .flex_col()
+            .gap(p.sp(8.0))
+            .child(
+                div()
+                    .text_size(p.sp(11.5))
+                    .text_color(p.text_secondary)
+                    .child(tr(
+                        lang,
+                        "Objects <= 256 KiB (after deflate) are stored in per-account hashed SQLCipher 4 databases (acct_*.db); larger objects use 256-bucket subdirectories. Quarantine stays isolated on disk. Legacy flat files remain seamlessly readable.",
+                        "压缩后 <= 256 KiB 的小对象自动存入按账户哈希隔离的 SQLCipher 4 小对象库（acct_*.db）；大对象按 256 路两级目录分桶存放；隔离区保持磁盘物理隔离。旧版平铺碎文件始终可直接读取。",
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(p.sp(11.5))
+                    .text_color(p.text_primary)
+                    .child(if lang.is_zh() {
+                        format!(
+                            "小对象库：{} 个（{}）· 分桶大文件：{} 个（{}）· 待归并旧碎文件：{} 个（{}）· 隔离区：{} 个",
+                            st.account_db_count,
+                            fmt_mib(st.account_db_bytes),
+                            st.bucketed_file_count,
+                            fmt_mib(st.bucketed_file_bytes),
+                            st.legacy_flat_file_count,
+                            fmt_mib(st.legacy_flat_file_bytes),
+                            st.quarantine_file_count,
+                        )
+                    } else {
+                        format!(
+                            "Small-blob DBs: {} ({}) · Bucketed large files: {} ({}) · Legacy flat files: {} ({}) · Quarantine: {}",
+                            st.account_db_count,
+                            fmt_mib(st.account_db_bytes),
+                            st.bucketed_file_count,
+                            fmt_mib(st.bucketed_file_bytes),
+                            st.legacy_flat_file_count,
+                            fmt_mib(st.legacy_flat_file_bytes),
+                            st.quarantine_file_count,
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(p.sp(8.0))
+                    .child(
+                        chip(
+                            SharedString::from("set-storage-refresh").into(),
+                            tr(lang, "Refresh Stats", "刷新统计").to_owned(),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_blob_storage_stats(cx);
+                        })),
+                    )
+                    .child(
+                        chip(
+                            SharedString::from("set-storage-migrate").into(),
+                            if self.storage_migrating {
+                                tr(lang, "Pause Compaction", "暂停归并").to_owned()
+                            } else {
+                                tr(lang, "Compact Legacy Files", "归并旧碎文件").to_owned()
+                            },
+                            self.storage_migrating,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_legacy_blob_migration(cx);
+                        })),
+                    )
+                    .child(
+                        chip(
+                            SharedString::from("set-storage-gc").into(),
+                            if self.storage_gc_busy {
+                                tr(lang, "Shrinking...", "回收中...").to_owned()
+                            } else {
+                                tr(lang, "Run GC & Shrink Space", "清理孤儿并收缩空间").to_owned()
+                            },
+                            self.storage_gc_busy,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run_blob_gc_and_vacuum(cx);
+                        })),
+                    ),
+            );
+        if let Some((tone, msg)) = &self.storage_note {
+            let (bg, fg, bdr) = p.badge_colors(*tone);
+            storage_body = storage_body.child(
+                div()
+                    .p(p.sp(8.0))
+                    .rounded(p.r_sm)
+                    .bg(bg)
+                    .border_1()
+                    .border_color(bdr)
+                    .text_size(p.sp(11.0))
+                    .text_color(fg)
+                    .child(msg.clone()),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -1620,6 +1916,14 @@ impl TmailShell {
                     "DNS 解析设置（普通 / DoT / DoH 加密）",
                 ),
                 dns_body,
+            ))
+            .child(card(
+                tr(
+                    lang,
+                    "Encrypted Storage & Small-File Optimization",
+                    "加密存储与碎文件优化",
+                ),
+                storage_body,
             ))
             .child(card(
                 tr(

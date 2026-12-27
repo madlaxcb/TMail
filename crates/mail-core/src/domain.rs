@@ -552,6 +552,8 @@ pub struct AppSettingsRecord {
     pub compose_in_tab: bool,
     pub background_body_precache: bool,
     #[serde(default)]
+    pub prerender_new_mail_on_sync: bool,
+    #[serde(default)]
     pub high_contrast: bool,
     #[serde(default)]
     pub onboarding_dismissed: bool,
@@ -620,6 +622,7 @@ impl Default for AppSettingsRecord {
             notification_fullscreen_sound_only: true,
             compose_in_tab: true,
             background_body_precache: false,
+            prerender_new_mail_on_sync: false,
             high_contrast: false,
             onboarding_dismissed: false,
             auto_sync_idle: false,
@@ -968,6 +971,7 @@ mod tests {
         let mut parsed: AppSettingsRecord =
             serde_json::from_str(legacy_json).expect("legacy settings deserialize");
         assert_eq!(parsed.theme_mode, None);
+        assert!(!parsed.prerender_new_mail_on_sync);
         assert!(parsed.effective_dark_mode(false));
         assert_eq!(parsed.resolved_theme_preference(), ThemePreference::Dark);
 

@@ -34,7 +34,7 @@ It isolates untrusted HTML/MIME/PDF parsing inside a zero-network, zero-write OS
   - **Windows**: AppContainer + Restricted Job Object + explicit handle inheritance allowlist.
   - **Fail-Closed**: If OS sandbox enforcement is unavailable, HTML/PDF rendering refuses to run and falls back safely to the Stage-1 plain-text escape hatch.
 - **CPU Tiled HTML Renderer (Blitz + Vello CPU)**: Sanitizes HTML/CSS with strict whitelists (zero JavaScript, zero `<iframe>`, zero `<svg>` execution, zero overlay positioning), rasterizes into `512 px` CPU bitmap tiles, and renders text selection and `Ctrl+F` highlights as UI overlays without re-rasterizing.
-- **Encrypted Local Vault**: SQLCipher 4 database + encrypted blob store backed by either your OS Keyring (`DPAPI` / `Secret Service`) or an Argon2id (`64 MiB`) Master Password with HKDF-SHA256 domain-separated keys and `Zeroizing` key material.
+- **Encrypted Local Vault**: SQLCipher 4 databases (metadata + per-account tiered small-blob stores with deflate `TMBL2` AEAD frames and 256-bucket large-object files) backed by either your OS Keyring (`DPAPI` / `Secret Service`) or an Argon2id (`64 MiB`) Master Password with HKDF-SHA256 domain-separated keys and `Zeroizing` key material.
 - **Anti-TOCTOU Privacy Image Proxy**: Remote images are blocked by default. When explicitly allowed (once or via composite `(sender, origin)` whitelist), the host proxy strips `Cookie`/`Referer`/`Authorization` and tracking parameters, resolves DNS per redirect hop while rejecting private/loopback/CGNAT/metadata IPs, connects directly to validated IPs, and re-encodes images into clean passive PNGs.
 - **Honest Attachment & Link Protection**:
   - Real-URL hover bubble (strips `user:pass@`, highlights eTLD+1, shows Punycode on homograph domains) + click confirmation dialog.
@@ -68,7 +68,7 @@ It isolates untrusted HTML/MIME/PDF parsing inside a zero-network, zero-write OS
 | `apps/content-worker` | Zero-network, zero-write OS-sandboxed MIME/HTML/PDF parsing & CPU tile rasterizer |
 | `apps/desktop-iced` | Pure-CPU Iced fallback frontend (currently shelved / excluded from default release packages) |
 | `crates/mail-core` | Domain models, design tokens, IPC schemas, JWZ threading, shortcuts, i18n (`UiLanguage`), calendar math |
-| `crates/mail-storage` | SQLCipher 4 encrypted DB, CJK FTS5 search, AEAD encrypted blob store, credential sealing |
+| `crates/mail-storage` | SQLCipher 4 encrypted DBs (metadata + tiered small-blob stores), CJK FTS5 search, `TMBL2` compressed AEAD blob store, credential sealing |
 | `crates/mail-protocol` | IMAP/SMTP/JMAP, OAuth2 PKCE, DoH/DoT/Proxy transport, Privacy Image Proxy, DKIM/Auth-Results, Thunderbird/PIM importers, Minisign updater |
 | `crates/mail-renderer` | Streaming HTML pre-scanner, `ammonia` + `cssparser` sanitizers, Blitz layout & Vello CPU tile pipeline, PDF preview |
 | `crates/mail-security` | OpenPGP, S/MIME 4.0, anti-phishing heuristics, archive/macro guard, Bayesian spam filter, AV scanner adapters |
