@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_results;
+pub mod backup_backends;
 pub mod clamav_installer;
 pub mod composer;
 pub mod dkim;

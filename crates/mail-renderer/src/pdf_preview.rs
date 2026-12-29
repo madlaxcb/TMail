@@ -15,6 +15,11 @@ pub const MAX_PDF_PAGES: u32 = 50;
 pub const MAX_PDF_STREAMS: usize = 256;
 pub const MAX_PDF_STREAM_DECOMPRESSED: usize = 8 * 1024 * 1024;
 pub const MAX_DECOMPRESS_RATIO: usize = 100;
+/// Only flag compression-ratio bombs once a single stream decompresses past 256 KiB;
+/// legitimate PDFs frequently have small solid-fill masks, padding, or CMap streams
+/// (e.g. 100 B -> 16 KiB) whose ratio exceeds 100:1 without posing any DoS risk.
+pub const MIN_FLATE_BOMB_DECOMPRESSED: usize = 256 * 1024;
+const MAX_CMAP_ENTRIES: usize = 16_384;
 
 #[derive(Debug, Clone)]
 pub struct RenderedPdfPreview {
@@ -76,53 +81,395 @@ fn count_pdf_pages(raw: &[u8]) -> u32 {
     count.max(1)
 }
 
-fn extract_pdf_text_operators(stream_text: &str, out: &mut String) {
-    let bytes = stream_text.as_bytes();
-    let mut i = 0usize;
-    let mut in_paren = false;
-    let mut escaped = false;
-    let mut cur = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_paren {
-            if escaped {
-                match b {
-                    b'n' => cur.push('\n'),
-                    b'r' => cur.push('\r'),
-                    b't' => cur.push('\t'),
-                    _ => cur.push(b as char),
+fn decode_hex_bytes(hex: &[u8]) -> Vec<u8> {
+    let mut nibbles = Vec::with_capacity(hex.len());
+    for &b in hex {
+        let v = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => continue,
+        };
+        nibbles.push(v);
+    }
+    if nibbles.len() % 2 == 1 {
+        nibbles.push(0);
+    }
+    let mut out = Vec::with_capacity(nibbles.len() / 2);
+    for pair in nibbles.chunks_exact(2) {
+        out.push((pair[0] << 4) | pair[1]);
+    }
+    out
+}
+
+fn decode_utf16be_to_string(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+fn next_hex_token(s: &str, start: usize) -> Option<(Vec<u8>, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i] != b'<' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let open = i + 1;
+    let mut j = open;
+    while j < bytes.len() && bytes[j] != b'>' {
+        j += 1;
+    }
+    if j >= bytes.len() {
+        return None;
+    }
+    Some((decode_hex_bytes(&bytes[open..j]), j + 1))
+}
+
+fn parse_tounicode_cmap(stream_text: &str, cmap: &mut HashMap<Vec<u8>, String>) {
+    if cmap.len() >= MAX_CMAP_ENTRIES {
+        return;
+    }
+    // Parse beginbfchar ... endbfchar sections.
+    let mut search_from = 0usize;
+    while let Some(rel) = stream_text[search_from..].find("beginbfchar") {
+        let sec_start = search_from + rel + "beginbfchar".len();
+        let Some(end_rel) = stream_text[sec_start..].find("endbfchar") else {
+            break;
+        };
+        let section = &stream_text[sec_start..sec_start + end_rel];
+        let mut cursor = 0usize;
+        while cmap.len() < MAX_CMAP_ENTRIES {
+            let Some((src, after_src)) = next_hex_token(section, cursor) else {
+                break;
+            };
+            let Some((dst, after_dst)) = next_hex_token(section, after_src) else {
+                break;
+            };
+            cursor = after_dst;
+            if let Some(decoded) = decode_utf16be_to_string(&dst) {
+                if !decoded.is_empty() {
+                    cmap.entry(src).or_insert(decoded);
                 }
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b')' {
-                in_paren = false;
-                if !cur.trim().is_empty() {
-                    if !out.is_empty() {
-                        out.push(' ');
-                    }
-                    out.push_str(cur.trim());
-                }
-                cur.clear();
-            } else if b.is_ascii_graphic() || b == b' ' {
-                cur.push(b as char);
             }
-        } else if b == b'(' {
-            in_paren = true;
-            cur.clear();
+        }
+        search_from = sec_start + end_rel + "endbfchar".len();
+    }
+
+    // Parse beginbfrange ... endbfrange sections.
+    search_from = 0;
+    while let Some(rel) = stream_text[search_from..].find("beginbfrange") {
+        let sec_start = search_from + rel + "beginbfrange".len();
+        let Some(end_rel) = stream_text[sec_start..].find("endbfrange") else {
+            break;
+        };
+        let section = &stream_text[sec_start..sec_start + end_rel];
+        let mut cursor = 0usize;
+        while cmap.len() < MAX_CMAP_ENTRIES {
+            let Some((lo, after_lo)) = next_hex_token(section, cursor) else {
+                break;
+            };
+            let Some((hi, after_hi)) = next_hex_token(section, after_lo) else {
+                break;
+            };
+            let rest = section[after_hi..].trim_start();
+            let rest_offset = section.len() - rest.len();
+            if rest.starts_with('[') {
+                let Some(close_br) = rest.find(']') else {
+                    break;
+                };
+                let arr_slice = &rest[1..close_br];
+                let mut arr_cur = 0usize;
+                let width = lo.len();
+                let lo_val = lo.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
+                let hi_val = hi.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
+                let mut code = lo_val;
+                while code <= hi_val && cmap.len() < MAX_CMAP_ENTRIES {
+                    let Some((dst, next_cur)) = next_hex_token(arr_slice, arr_cur) else {
+                        break;
+                    };
+                    arr_cur = next_cur;
+                    if let Some(decoded) = decode_utf16be_to_string(&dst) {
+                        let key = u32_to_be_bytes(code, width);
+                        cmap.entry(key).or_insert(decoded);
+                    }
+                    code = code.saturating_add(1);
+                }
+                cursor = rest_offset + close_br + 1;
+            } else {
+                let Some((dst_start, after_dst)) = next_hex_token(section, after_hi) else {
+                    break;
+                };
+                cursor = after_dst;
+                let width = lo.len();
+                if width > 0 && width <= 4 && dst_start.len() == 2 {
+                    let lo_val = lo.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
+                    let hi_val = hi.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
+                    let mut dst_u16 = u16::from_be_bytes([dst_start[0], dst_start[1]]);
+                    let span = hi_val.saturating_sub(lo_val).min(512);
+                    for offset in 0..=span {
+                        if cmap.len() >= MAX_CMAP_ENTRIES {
+                            break;
+                        }
+                        if let Some(ch) = char::from_u32(dst_u16 as u32) {
+                            let key = u32_to_be_bytes(lo_val + offset, width);
+                            cmap.entry(key).or_insert_with(|| ch.to_string());
+                        }
+                        dst_u16 = dst_u16.saturating_add(1);
+                    }
+                }
+            }
+        }
+        search_from = sec_start + end_rel + "endbfrange".len();
+    }
+}
+
+fn u32_to_be_bytes(val: u32, width: usize) -> Vec<u8> {
+    let raw = val.to_be_bytes();
+    let w = width.clamp(1, 4);
+    raw[4 - w..].to_vec()
+}
+
+fn decode_pdf_bytes_with_cmap(bytes: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    // UTF-16BE BOM inside literal or hex string.
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        if let Some(s) = decode_utf16be_to_string(&bytes[2..]) {
+            return s;
+        }
+    }
+    // Try CMap lookup (prefer 2-byte CID codes when even length, then 1-byte fallback).
+    if !cmap.is_empty() {
+        if bytes.len().is_multiple_of(2) {
+            let mut mapped = String::new();
+            let mut hits = 0usize;
+            for chunk in bytes.chunks_exact(2) {
+                if let Some(s) = cmap.get(chunk) {
+                    mapped.push_str(s);
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                return mapped;
+            }
+        }
+        let mut mapped1 = String::new();
+        let mut hits1 = 0usize;
+        for &b in bytes {
+            if let Some(s) = cmap.get(&[b][..]) {
+                mapped1.push_str(s);
+                hits1 += 1;
+            }
+        }
+        if hits1 > 0 {
+            return mapped1;
+        }
+    }
+    // Fallback: UTF-16BE if every high byte is 0x00 (common ASCII-in-CID hex strings).
+    if bytes.len() >= 2
+        && bytes.len().is_multiple_of(2)
+        && bytes.chunks_exact(2).all(|c| c[0] == 0 && (0x20..=0x7E).contains(&c[1]))
+    {
+        return bytes.chunks_exact(2).map(|c| c[1] as char).collect();
+    }
+    // Fallback: valid UTF-8 or printable ASCII/Latin-1.
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if s.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) {
+            return s.to_owned();
+        }
+    }
+    bytes
+        .iter()
+        .filter_map(|&b| {
+            if (0x20..=0x7E).contains(&b) {
+                Some(b as char)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn push_pdf_fragment(out: &mut String, frag: &str) {
+    let trimmed = frag.trim_matches('\0');
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(last) = out.chars().last() {
+        if !last.is_whitespace() && !trimmed.starts_with(char::is_whitespace) {
+            // Keep adjacent TJ glyph fragments joined unless separated by whitespace/newline.
+        }
+    }
+    out.push_str(trimmed);
+}
+
+fn extract_pdf_text_operators(
+    stream_bytes: &[u8],
+    cmap: &HashMap<Vec<u8>, String>,
+    out: &mut String,
+) {
+    let mut i = 0usize;
+    let mut in_bt = false;
+    let mut line_buf = String::new();
+    let flush_line = |line_buf: &mut String, out: &mut String| {
+        let t = line_buf.trim();
+        if !t.is_empty() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(t);
+        }
+        line_buf.clear();
+    };
+
+    while i < stream_bytes.len() && out.len() < 128 * 1024 {
+        let b = stream_bytes[i];
+        if b == b'(' && in_bt {
+            // PDF literal string with balanced parentheses & escape sequences.
+            i += 1;
+            let mut depth = 1usize;
+            let mut raw_str = Vec::new();
+            while i < stream_bytes.len() && depth > 0 {
+                let c = stream_bytes[i];
+                if c == b'\\' && i + 1 < stream_bytes.len() {
+                    i += 1;
+                    let esc = stream_bytes[i];
+                    match esc {
+                        b'n' => raw_str.push(b'\n'),
+                        b'r' => raw_str.push(b'\r'),
+                        b't' => raw_str.push(b'\t'),
+                        b'b' => raw_str.push(0x08),
+                        b'f' => raw_str.push(0x0C),
+                        b'(' | b')' | b'\\' => raw_str.push(esc),
+                        b'0'..=b'7' => {
+                            let mut val = (esc - b'0') as u16;
+                            for _ in 0..2 {
+                                if i + 1 < stream_bytes.len()
+                                    && matches!(stream_bytes[i + 1], b'0'..=b'7')
+                                {
+                                    i += 1;
+                                    val = (val << 3) | (stream_bytes[i] - b'0') as u16;
+                                } else {
+                                    break;
+                                }
+                            }
+                            raw_str.push((val & 0xFF) as u8);
+                        }
+                        b'\r' => {
+                            if i + 1 < stream_bytes.len() && stream_bytes[i + 1] == b'\n' {
+                                i += 1;
+                            }
+                        }
+                        b'\n' => {}
+                        _ => raw_str.push(esc),
+                    }
+                    i += 1;
+                } else if c == b'(' {
+                    depth += 1;
+                    raw_str.push(c);
+                    i += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth > 0 {
+                        raw_str.push(c);
+                    }
+                    i += 1;
+                } else {
+                    raw_str.push(c);
+                    i += 1;
+                }
+            }
+            let decoded = decode_pdf_bytes_with_cmap(&raw_str, cmap);
+            push_pdf_fragment(&mut line_buf, &decoded);
+            continue;
+        }
+        if b == b'<' && in_bt {
+            if stream_bytes.get(i + 1) == Some(&b'<') {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            let start = i;
+            while i < stream_bytes.len() && stream_bytes[i] != b'>' {
+                i += 1;
+            }
+            let hex_raw = decode_hex_bytes(&stream_bytes[start..i]);
+            if i < stream_bytes.len() {
+                i += 1;
+            }
+            let decoded = decode_pdf_bytes_with_cmap(&hex_raw, cmap);
+            push_pdf_fragment(&mut line_buf, &decoded);
+            continue;
+        }
+        // Check PDF operators (delimited ASCII tokens).
+        if b.is_ascii_alphabetic() || b == b'\'' || b == b'"' {
+            let tok_start = i;
+            i += 1;
+            while i < stream_bytes.len()
+                && (stream_bytes[i].is_ascii_alphanumeric() || stream_bytes[i] == b'*')
+            {
+                i += 1;
+            }
+            match &stream_bytes[tok_start..i] {
+                b"BT" => {
+                    in_bt = true;
+                }
+                b"ET" => {
+                    in_bt = false;
+                    flush_line(&mut line_buf, out);
+                }
+                b"Td" | b"TD" | b"T*" | b"Tm" | b"'" | b"\""
+                    if in_bt && !line_buf.trim().is_empty() =>
+                {
+                    flush_line(&mut line_buf, out);
+                }
+                b"Tj" | b"TJ" if in_bt && !line_buf.ends_with(' ') && !line_buf.is_empty() => {
+                    line_buf.push(' ');
+                }
+                _ => {}
+            }
+            continue;
         }
         i += 1;
+    }
+    flush_line(&mut line_buf, out);
+}
+
+fn strip_pdf_stream_eol(bytes: &[u8]) -> &[u8] {
+    if let Some(rest) = bytes.strip_suffix(b"\r\n") {
+        rest
+    } else if let Some(rest) = bytes.strip_suffix(b"\n") {
+        rest
+    } else if let Some(rest) = bytes.strip_suffix(b"\r") {
+        rest
+    } else {
+        bytes
     }
 }
 
 fn extract_streams_and_text(raw: &[u8], stripped_threats: &mut Vec<String>) -> String {
-    let mut extracted = String::new();
+    let mut decoded_streams: Vec<Vec<u8>> = Vec::new();
     let mut pos = 0usize;
     let mut total_decompressed = 0usize;
     let mut stream_count = 0usize;
 
     while let Some(rel_start) = raw[pos..].windows(6).position(|w| w == b"stream") {
-        let s_idx = pos + rel_start + 6;
+        let abs_start = pos + rel_start;
+        // Avoid matching `endstream` or identifiers ending in `stream`.
+        if abs_start > 0 && raw[abs_start - 1].is_ascii_alphanumeric() {
+            pos = abs_start + 6;
+            continue;
+        }
+        let s_idx = abs_start + 6;
         let data_start = if raw.get(s_idx..s_idx + 2) == Some(b"\r\n") {
             s_idx + 2
         } else if raw.get(s_idx) == Some(&b'\n') || raw.get(s_idx) == Some(&b'\r') {
@@ -144,8 +491,15 @@ fn extract_streams_and_text(raw: &[u8], stripped_threats: &mut Vec<String>) -> S
             }
             break;
         }
-        let stream_bytes = raw[data_start..data_start + rel_end].trim_ascii_end();
-        let dict_prefix = &raw[pos..pos + rel_start];
+        // Only strip the single PDF EOL right before `endstream`, never `trim_ascii_end()`
+        // which could truncate trailing whitespace bytes inside a zlib Adler-32 checksum.
+        let stream_bytes = strip_pdf_stream_eol(&raw[data_start..data_start + rel_end]);
+        let obj_slice = &raw[pos..abs_start];
+        let dict_prefix = obj_slice
+            .windows(2)
+            .rposition(|w| w == b"<<")
+            .map(|idx| &obj_slice[idx..])
+            .unwrap_or(obj_slice);
         let is_flate = dict_prefix
             .windows(b"/FlateDecode".len())
             .any(|w| w == b"/FlateDecode");
@@ -163,26 +517,41 @@ fn extract_streams_and_text(raw: &[u8], stripped_threats: &mut Vec<String>) -> S
             let mut decompressed = Vec::new();
             if limited.read_to_end(&mut decompressed).is_ok() {
                 let ratio = decompressed.len() / stream_bytes.len().max(1);
-                if decompressed.len() > remaining || ratio > MAX_DECOMPRESS_RATIO {
+                let is_bomb = decompressed.len() > remaining
+                    || (decompressed.len() > MIN_FLATE_BOMB_DECOMPRESSED
+                        && ratio > MAX_DECOMPRESS_RATIO);
+                if is_bomb {
                     if !stripped_threats.iter().any(|t| t == "BoundedFlateBombBlocked") {
                         stripped_threats.push("BoundedFlateBombBlocked".to_owned());
                     }
                     break;
                 }
                 total_decompressed = total_decompressed.saturating_add(decompressed.len());
-                let s = String::from_utf8_lossy(&decompressed);
-                if s.contains("BT") && (s.contains("Tj") || s.contains("TJ")) {
-                    extract_pdf_text_operators(&s, &mut extracted);
-                }
+                decoded_streams.push(decompressed);
             }
-        } else {
-            let s = String::from_utf8_lossy(stream_bytes);
-            if s.contains("BT") && (s.contains("Tj") || s.contains("TJ")) {
-                extract_pdf_text_operators(&s, &mut extracted);
-            }
+        } else if !stream_bytes.is_empty() {
+            decoded_streams.push(stream_bytes.to_vec());
         }
 
         pos = data_start + rel_end + 9;
+    }
+
+    // Pass 1: Collect /ToUnicode CMap tables from all streams.
+    let mut cmap: HashMap<Vec<u8>, String> = HashMap::new();
+    for stream in &decoded_streams {
+        let s = String::from_utf8_lossy(stream);
+        if s.contains("beginbfchar") || s.contains("beginbfrange") {
+            parse_tounicode_cmap(&s, &mut cmap);
+        }
+    }
+
+    // Pass 2: Extract text operators from page content streams.
+    let mut extracted = String::new();
+    for stream in &decoded_streams {
+        let s = String::from_utf8_lossy(stream);
+        if s.contains("BT") && (s.contains("Tj") || s.contains("TJ") || s.contains('\'')) {
+            extract_pdf_text_operators(stream, &cmap, &mut extracted);
+        }
         if extracted.len() >= 128 * 1024 {
             break;
         }
@@ -401,5 +770,96 @@ mod tests {
             .result
             .stripped_threats
             .contains(&"BoundedPdfStreamCountBlocked".to_owned()));
+    }
+
+    #[test]
+    fn small_high_ratio_stream_does_not_false_positive_and_tounicode_hex_extracts() {
+        // 1) A 32 KiB zero-padded image/mask stream compresses to < 80 bytes (>400:1 ratio)
+        //    but is well below MIN_FLATE_BOMB_DECOMPRESSED (256 KiB), so it must NOT trip FlateBomb.
+        let mut mask_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        mask_enc.write_all(&vec![0u8; 32 * 1024]).unwrap();
+        let mask_stream = mask_enc.finish().unwrap();
+
+        // 2) A /ToUnicode CMap stream mapping 2-byte glyph IDs to "Invoice #73051"
+        let cmap_body = b"beginbfchar\n<0001> <0049>\n<0002> <006E>\n<0003> <0076>\n<0004> <006F>\n<0005> <0069>\n<0006> <0063>\n<0007> <0065>\nendbfchar\n";
+        let mut cmap_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        cmap_enc.write_all(cmap_body).unwrap();
+        let cmap_stream = cmap_enc.finish().unwrap();
+
+        // 3) Page content stream using hex TJ + literal text
+        let mut content_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        content_enc
+            .write_all(b"BT /F1 12 Tf [<0001000200030004000500060007>] TJ 0 -16 Td (#73051 Paid) Tj ET")
+            .unwrap();
+        let content_stream = content_enc.finish().unwrap();
+
+        let mut pdf = b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n".to_vec();
+        pdf.extend_from_slice(b"2 0 obj << /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&mask_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(b"3 0 obj << /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&cmap_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(b"4 0 obj << /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&content_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let req = PdfPreviewRequest {
+            request_id: 3,
+            account_id: "acct".to_owned(),
+            attachment_id: "att-inv".to_owned(),
+            filename: "DN_INV_73051.pdf".to_owned(),
+            raw_byte_len: pdf.len(),
+            viewport_width_px: 600,
+            scale_factor_milli: 1000,
+            pixel_format: PixelFormat::Bgra8,
+            dark_mode_adapt: false,
+        };
+        let out = inspect_and_render_pdf_preview(&req, SandboxStatus::Enforced, &pdf);
+        assert!(
+            !out.result
+                .stripped_threats
+                .contains(&"BoundedFlateBombBlocked".to_owned()),
+            "small legitimate stream should not trigger BoundedFlateBombBlocked: {:?}",
+            out.result.stripped_threats
+        );
+        assert!(
+            out.result.extracted_text.contains("Invoice"),
+            "expected ToUnicode hex text, got: {}",
+            out.result.extracted_text
+        );
+        assert!(
+            out.result.extracted_text.contains("#73051 Paid"),
+            "expected literal text, got: {}",
+            out.result.extracted_text
+        );
+    }
+
+    #[test]
+    fn real_flate_bomb_above_256kib_and_100x_ratio_is_still_blocked() {
+        let mut bomb_enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        bomb_enc.write_all(&vec![0u8; 512 * 1024]).unwrap();
+        let bomb_stream = bomb_enc.finish().unwrap();
+
+        let mut pdf = b"%PDF-1.7\n1 0 obj << /Type /Page /Filter /FlateDecode >>\nstream\n".to_vec();
+        pdf.extend_from_slice(&bomb_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let req = PdfPreviewRequest {
+            request_id: 4,
+            account_id: "acct".to_owned(),
+            attachment_id: "att-bomb".to_owned(),
+            filename: "bomb.pdf".to_owned(),
+            raw_byte_len: pdf.len(),
+            viewport_width_px: 600,
+            scale_factor_milli: 1000,
+            pixel_format: PixelFormat::Bgra8,
+            dark_mode_adapt: false,
+        };
+        let out = inspect_and_render_pdf_preview(&req, SandboxStatus::Enforced, &pdf);
+        assert!(out
+            .result
+            .stripped_threats
+            .contains(&"BoundedFlateBombBlocked".to_owned()));
     }
 }

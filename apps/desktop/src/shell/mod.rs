@@ -10,6 +10,7 @@ mod reader_pane;
 mod sidebar;
 mod title_bar;
 mod v25_settings;
+mod v29_backup_storage;
 
 use crate::account_wizard::{AccountWizardState, WizardInputHandles};
 use crate::command_palette::CommandPaletteState;
@@ -127,11 +128,44 @@ impl Render for DragMessageBadge {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingAttachmentActionKind {
+    SaveAs,
+    ImportIcs,
+    ImportVcf,
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingSaveConfirmation {
+    pub attachment_id: String,
+    pub message_id: String,
+    pub part_id: String,
     pub filename: String,
     pub bytes: Vec<u8>,
     pub scan_state: ScanState,
+    pub is_scanning: bool,
+    pub action_kind: PendingAttachmentActionKind,
+}
+
+#[derive(Clone)]
+pub(crate) struct AttachmentOpenCheckModalState {
+    pub attachment_id: String,
+    pub message_id: String,
+    pub part_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub scan_engine: Option<String>,
+    pub scan_state: ScanState,
+    pub scan_detail: Option<String>,
+    pub is_scanning: bool,
+    pub decision_tone: BadgeTone,
+    pub decision_title_en: String,
+    pub decision_title_zh: String,
+    pub decision_detail_en: String,
+    pub decision_detail_zh: String,
+    pub can_save: bool,
+    pub can_scan: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -275,6 +309,9 @@ pub struct TmailShell {
     pub(crate) show_full_headers: bool,
     pub(crate) raw_source_modal: Option<(String, String, bool)>,
     pub(crate) pending_save_confirm: Option<PendingSaveConfirmation>,
+    pub(crate) open_check_modal: Option<AttachmentOpenCheckModalState>,
+    pub(crate) scanning_attachments: HashSet<String>,
+    pub(crate) previewing_pdf_attachment: Option<String>,
     pub(crate) cached_otp: std::cell::RefCell<Option<CachedOtpEntry>>,
     pub(crate) message_list_limit: usize,
     pub(crate) pending_sync_compose_inputs: bool,
@@ -404,6 +441,7 @@ pub struct TmailShell {
     pub(crate) storage_gc_busy: bool,
     pub(crate) storage_note: Option<(BadgeTone, String)>,
     pub(crate) pim: pim_actions::PimShellState,
+    pub(crate) v29: v29_backup_storage::V29BackupStorageState,
     pub(crate) status_note: String,
 }
 
@@ -955,6 +993,13 @@ impl TmailShell {
             }
         };
         let storage_stats = vault.blob_storage_stats();
+        let data_overview = vault.data_dir_overview();
+        let v29 = v29_backup_storage::V29BackupStorageState::new(
+            &settings.backup,
+            data_overview,
+            window,
+            cx,
+        );
         let mut shell = Self {
             focus_handle: cx.focus_handle(),
             is_dark: effective_dark,
@@ -1007,6 +1052,9 @@ impl TmailShell {
             show_full_headers: false,
             raw_source_modal: None,
             pending_save_confirm: None,
+            open_check_modal: None,
+            scanning_attachments: HashSet::new(),
+            previewing_pdf_attachment: None,
             cached_otp: std::cell::RefCell::new(None),
             message_list_limit: 200,
             pending_sync_compose_inputs: false,
@@ -1135,6 +1183,7 @@ impl TmailShell {
             storage_gc_busy: false,
             storage_note: None,
             pim,
+            v29,
             status_note: format!(
                 "Zero-egress renderer · CJK: {}",
                 CJK_FALLBACK_ORDER.join(" -> ")
@@ -1149,6 +1198,7 @@ impl TmailShell {
         shell.start_offline_recovery_watcher(cx);
         shell.start_pim_reminder_watcher(cx);
         shell.start_notification_click_watcher(window, cx);
+        shell.start_backup_schedule_watcher(cx);
         if shell.settings.auto_check_updates
             && !shell.settings.update_manifest_url.trim().is_empty()
         {
@@ -2005,6 +2055,7 @@ impl Render for TmailShell {
                     self.custom_av_cli_input
                         .update(cx, |st, cx| st.set_value(new_path, window, cx));
                 }
+                self.flush_v29_pending_input_syncs(window, cx);
                 let v24_cards_slot = self.render_v24_settings_cards(&p, cx);
                 let settings_el = render_settings_view(
                     &self.settings,
@@ -3156,6 +3207,18 @@ impl Render for TmailShell {
             })
             .when_some(self.pending_save_confirm.clone(), |d, req| {
                 d.child(self.render_save_attachment_confirm_modal(&p, &req, cx))
+            })
+            .when_some(self.open_check_modal.clone(), |d, modal| {
+                d.child(self.render_open_check_modal(&p, &modal, cx))
+            })
+            .when(self.v29.snapshots_modal_open, |d| {
+                d.child(self.render_backup_snapshots_modal(&p, cx))
+            })
+            .when(self.v29.reset_settings_confirm_open, |d| {
+                d.child(self.render_reset_settings_modal(&p, cx))
+            })
+            .when(self.v29.factory_reset_modal_open, |d| {
+                d.child(self.render_factory_reset_modal(&p, cx))
             })
             .when_some(self.confirm_link_target.clone(), |d, target| {
                 d.child(self.render_link_confirm_modal(&p, &target, cx))

@@ -1,4 +1,6 @@
-use super::{PendingSaveConfirmation, TmailShell};
+use super::{
+    AttachmentOpenCheckModalState, PendingAttachmentActionKind, PendingSaveConfirmation, TmailShell,
+};
 use crate::command_palette::{build_filtered_palette_items, render_command_palette};
 use crate::icons::{ICON_LOCK, ICON_MAIL, ICON_SHIELD_CHECK, lucide_icon};
 use crate::security_center::SecurityCenterTab;
@@ -574,6 +576,62 @@ impl TmailShell {
     ) -> Stateful<Div> {
         let lang = self.settings.language;
         let (warn_bg, warn_fg, warn_border) = p.badge_colors(BadgeTone::Warning);
+        let modal_title = match req.action_kind {
+            PendingAttachmentActionKind::SaveAs => tr(
+                lang,
+                "Confirm Saving Unverified Attachment",
+                "确认保存未验证附件",
+            ),
+            PendingAttachmentActionKind::ImportIcs => tr(
+                lang,
+                "Confirm Importing Unverified Calendar (.ics)",
+                "确认导入未验证日历附件 (.ics)",
+            ),
+            PendingAttachmentActionKind::ImportVcf => tr(
+                lang,
+                "Confirm Importing Unverified Contact (.vcf)",
+                "确认导入未验证联系人附件 (.vcf)",
+            ),
+        };
+        let proceed_label = match req.action_kind {
+            PendingAttachmentActionKind::SaveAs => {
+                tr(lang, "Proceed to Save As…", "继续另存为…")
+            }
+            PendingAttachmentActionKind::ImportIcs => {
+                tr(lang, "Proceed to Import Calendar", "继续导入日历")
+            }
+            PendingAttachmentActionKind::ImportVcf => {
+                tr(lang, "Proceed to Import Contact", "继续导入联系人")
+            }
+        };
+        let warning_body = if req.is_scanning {
+            if lang.is_zh() {
+                format!(
+                    "“{}”正在后台杀毒扫描中，尚未完成验证。建议等待扫描结束后再操作；仅在完全信任发件人时继续。",
+                    req.filename
+                )
+            } else {
+                format!(
+                    "`{}` is currently being scanned in the background and is not verified yet. Wait for scan completion, or proceed only if you fully trust the sender.",
+                    req.filename
+                )
+            }
+        } else if lang.is_zh() {
+            format!(
+                "“{}”的扫描状态为「{}」（未经本地杀毒引擎验证）。建议先执行扫描，仅在信任发件人时继续。",
+                req.filename,
+                mail_core::presentation::scan_state_label(lang, req.scan_state)
+            )
+        } else {
+            format!(
+                "`{}` scan status is `{}` (not engine verified). Scanning first is recommended; proceed only if you trust the sender.",
+                req.filename,
+                mail_core::presentation::scan_state_label(lang, req.scan_state)
+            )
+        };
+        let can_scan_first =
+            !req.is_scanning && !self.scanning_attachments.contains(&req.attachment_id);
+        let att_id_scan_first = req.attachment_id.clone();
         div()
             .id("att-save-confirm-backdrop")
             .absolute()
@@ -588,8 +646,8 @@ impl TmailShell {
                 this.pending_save_confirm = None;
                 this.status_note = tr(
                     this.settings.language,
-                    "Cancelled saving unverified attachment.",
-                    "已取消保存未验证附件。",
+                    "Cancelled unverified attachment action.",
+                    "已取消未验证附件操作。",
                 )
                 .to_owned();
                 cx.stop_propagation();
@@ -599,7 +657,7 @@ impl TmailShell {
                 div()
                     .id("att-save-confirm-modal")
                     .occlude()
-                    .w(p.sp(480.0))
+                    .w(p.sp(500.0))
                     .max_w_full()
                     .p(p.sp(16.0))
                     .rounded(p.r_xl)
@@ -617,11 +675,7 @@ impl TmailShell {
                             .text_size(p.sp(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child(tr(
-                                lang,
-                                "Confirm Saving Unverified Attachment",
-                                "确认保存未验证附件",
-                            )),
+                            .child(modal_title),
                     )
                     .child(
                         div()
@@ -631,25 +685,36 @@ impl TmailShell {
                             .bg(warn_bg)
                             .text_size(p.sp(11.5))
                             .text_color(warn_fg)
-                            .child(if lang.is_zh() {
-                                format!(
-                                    "“{}”的扫描状态为「{}」（未经本地杀毒引擎验证）。请仅在信任发件人时保存。",
-                                    req.filename,
-                                    mail_core::presentation::scan_state_label(lang, req.scan_state)
-                                )
-                            } else {
-                                format!(
-                                    "`{}` scan status is `{}` (not engine verified). Save only if you trust the sender.",
-                                    req.filename,
-                                    mail_core::presentation::scan_state_label(lang, req.scan_state)
-                                )
-                            }),
+                            .child(warning_body),
                     )
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .gap(p.sp(6.0))
+                            .when(can_scan_first, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-save-att-scan-first")
+                                        .px(p.sp(10.0))
+                                        .py(p.sp(5.0))
+                                        .rounded(p.r_md)
+                                        .bg(p.selected)
+                                        .border_1()
+                                        .border_color(p.accent)
+                                        .text_size(p.sp(11.5))
+                                        .text_color(p.accent)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_save_confirm = None;
+                                            this.start_attachment_scan_async(
+                                                att_id_scan_first.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(tr(lang, "Scan First", "先去扫描")),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("btn-save-att-confirm-yes")
@@ -664,16 +729,38 @@ impl TmailShell {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(pending) = this.pending_save_confirm.take() {
-                                            this.prompt_save_bytes(
-                                                pending.filename,
-                                                pending.bytes,
-                                                tr(this.settings.language, "attachment", "附件"),
-                                                cx,
-                                            );
+                                            match pending.action_kind {
+                                                PendingAttachmentActionKind::SaveAs => {
+                                                    this.prompt_save_bytes(
+                                                        pending.filename,
+                                                        pending.bytes,
+                                                        tr(
+                                                            this.settings.language,
+                                                            "attachment",
+                                                            "附件",
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }
+                                                PendingAttachmentActionKind::ImportIcs => {
+                                                    this.execute_import_ics_attachment_now(
+                                                        &pending.message_id,
+                                                        &pending.part_id,
+                                                        cx,
+                                                    );
+                                                }
+                                                PendingAttachmentActionKind::ImportVcf => {
+                                                    this.execute_import_vcf_attachment_now(
+                                                        &pending.message_id,
+                                                        &pending.part_id,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
                                         }
                                         cx.notify();
                                     }))
-                                    .child(tr(lang, "Proceed to Save As…", "继续另存为…")),
+                                    .child(proceed_label),
                             )
                             .child(
                                 div()
@@ -689,13 +776,227 @@ impl TmailShell {
                                         this.pending_save_confirm = None;
                                         this.status_note = tr(
                                             this.settings.language,
-                                            "Cancelled saving unverified attachment.",
-                                            "已取消保存未验证附件。",
+                                            "Cancelled unverified attachment action.",
+                                            "已取消未验证附件操作。",
                                         )
                                         .to_owned();
                                         cx.notify();
                                     }))
                                     .child(tr(lang, "Cancel (Keep Safe)", "取消（保持安全）")),
+                            ),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_open_check_modal(
+        &self,
+        p: &TmailPalette,
+        modal: &AttachmentOpenCheckModalState,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let lang = self.settings.language;
+        let (tone_bg, tone_fg, tone_border) = p.badge_colors(modal.decision_tone);
+        let decision_title = if lang.is_zh() {
+            modal.decision_title_zh.clone()
+        } else {
+            modal.decision_title_en.clone()
+        };
+        let decision_detail = if lang.is_zh() {
+            modal.decision_detail_zh.clone()
+        } else {
+            modal.decision_detail_en.clone()
+        };
+        let scan_label = if modal.is_scanning {
+            tr(lang, "Scanning in background…", "后台扫描中…").to_owned()
+        } else {
+            mail_core::presentation::scan_state_label(lang, modal.scan_state).to_owned()
+        };
+        let att_id_scan = modal.attachment_id.clone();
+        let msg_id_save = modal.message_id.clone();
+        let part_id_save = modal.part_id.clone();
+        let can_scan = modal.can_scan && !self.scanning_attachments.contains(&modal.attachment_id);
+        let size_label = if modal.size_bytes >= 1024 * 1024 {
+            format!("{:.1} MiB", modal.size_bytes as f64 / (1024.0 * 1024.0))
+        } else if modal.size_bytes >= 1024 {
+            format!("{} KiB", modal.size_bytes / 1024)
+        } else {
+            format!("{} B", modal.size_bytes)
+        };
+
+        div()
+            .id("att-open-check-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.36))
+            .p(p.sp(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_check_modal = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("att-open-check-modal")
+                    .occlude()
+                    .w(p.sp(520.0))
+                    .max_w_full()
+                    .p(p.sp(16.0))
+                    .rounded(p.r_xl)
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(tone_border)
+                    .flex()
+                    .flex_col()
+                    .gap(p.sp(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(p.sp(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(tr(
+                                        lang,
+                                        "Attachment Open Security Check",
+                                        "附件打开安全校验",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(p.sp(8.0))
+                                    .py(p.sp(2.0))
+                                    .rounded(p.r_sm)
+                                    .bg(tone_bg)
+                                    .border_1()
+                                    .border_color(tone_border)
+                                    .text_size(p.sp(11.0))
+                                    .text_color(tone_fg)
+                                    .child(decision_title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(p.sp(10.0))
+                            .py(p.sp(8.0))
+                            .rounded(p.r_md)
+                            .bg(tone_bg)
+                            .border_1()
+                            .border_color(tone_border)
+                            .text_size(p.sp(11.5))
+                            .text_color(tone_fg)
+                            .child(decision_detail),
+                    )
+                    .child(
+                        div()
+                            .p(p.sp(10.0))
+                            .rounded(p.r_md)
+                            .bg(p.subtle_fill)
+                            .flex()
+                            .flex_col()
+                            .gap(p.sp(4.0))
+                            .text_size(p.sp(11.5))
+                            .text_color(p.text_secondary)
+                            .child(format!(
+                                "{}: {} ({}, {})",
+                                tr(lang, "File", "文件"),
+                                modal.filename,
+                                modal.mime_type,
+                                size_label
+                            ))
+                            .child(format!(
+                                "{}: {}",
+                                tr(lang, "AV Scan Status", "杀毒状态"),
+                                scan_label
+                            ))
+                            .when_some(modal.scan_engine.clone(), |d, eng| {
+                                d.child(format!(
+                                    "{}: {eng}",
+                                    tr(lang, "AV Engine", "杀毒引擎")
+                                ))
+                            })
+                            .when_some(modal.scan_detail.clone(), |d, detail| {
+                                d.child(format!(
+                                    "{}: {detail}",
+                                    tr(lang, "Engine Detail", "引擎详情")
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(p.sp(6.0))
+                            .when(can_scan, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-open-check-scan-now")
+                                        .px(p.sp(10.0))
+                                        .py(p.sp(5.0))
+                                        .rounded(p.r_md)
+                                        .bg(p.selected)
+                                        .border_1()
+                                        .border_color(p.accent)
+                                        .text_size(p.sp(11.5))
+                                        .text_color(p.accent)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_attachment_scan_async(
+                                                att_id_scan.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(tr(lang, "Scan Now", "立即扫描")),
+                                )
+                            })
+                            .when(modal.can_save, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-open-check-save-as")
+                                        .px(p.sp(10.0))
+                                        .py(p.sp(5.0))
+                                        .rounded(p.r_md)
+                                        .bg(p.subtle_fill)
+                                        .border_1()
+                                        .border_color(p.border_subtle)
+                                        .text_size(p.sp(11.5))
+                                        .text_color(p.text_primary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_check_modal = None;
+                                            this.save_attachment_via_dialog(
+                                                &msg_id_save,
+                                                &part_id_save,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(tr(lang, "Save As…", "另存为…")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-open-check-close")
+                                    .px(p.sp(10.0))
+                                    .py(p.sp(5.0))
+                                    .rounded(p.r_md)
+                                    .bg(p.accent)
+                                    .text_size(p.sp(11.5))
+                                    .text_color(p.text_on_accent)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_check_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child(tr(lang, "Close", "关闭")),
                             ),
                     ),
             )

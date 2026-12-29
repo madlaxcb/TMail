@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod app_log;
 pub mod domain;
 pub mod ipc;
 pub mod ledger;
@@ -23,6 +24,8 @@ pub enum EgressCategory {
     ManualDkimDns,
     /// User-initiated application update checks.
     ManualUpdateCheck,
+    /// User-configured or scheduled encrypted backup to S3/WebDAV.
+    CloudBackup,
 }
 
 /// Outcome of malware scanning for an attachment.
@@ -147,14 +150,15 @@ mod tests {
     }
 
     #[test]
-    fn egress_category_has_five_whitelist_items() {
+    fn egress_category_has_six_whitelist_items() {
         let all = [
             EgressCategory::MailTransport,
             EgressCategory::OAuth2,
             EgressCategory::RemoteImageProxy,
             EgressCategory::ManualDkimDns,
             EgressCategory::ManualUpdateCheck,
+            EgressCategory::CloudBackup,
         ];
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.len(), 6);
     }
 }

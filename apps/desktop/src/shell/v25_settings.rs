@@ -1925,6 +1925,7 @@ impl TmailShell {
                 ),
                 storage_body,
             ))
+            .child(self.render_v29_backup_and_data_dir_cards(p, cx))
             .child(card(
                 tr(
                     lang,

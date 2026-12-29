@@ -33,6 +33,11 @@ struct VaultUnlockState {
     show_password: bool,
     unlocking: bool,
     error_note: Option<String>,
+    restore_open: bool,
+    restore_dir_input: Entity<InputState>,
+    restore_pass_input: Entity<InputState>,
+    restore_busy: bool,
+    restore_note: Option<(BadgeTone, String)>,
     _subscription: Subscription,
 }
 
@@ -42,6 +47,18 @@ impl VaultUnlockState {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder(tr(lang, "Enter Master Password (Argon2id)...", "输入主密码（Argon2id）..."))
+        });
+        let restore_dir_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                lang,
+                "Local backup folder (containing repo.tmbk.json)",
+                "本地备份目录（包含 repo.tmbk.json）",
+            ))
+        });
+        let restore_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(tr(lang, "Backup passphrase (>= 10 chars)", "备份加密口令（>= 10 字符）"))
         });
         let sub = cx.subscribe_in(
             &password_input,
@@ -58,6 +75,11 @@ impl VaultUnlockState {
             show_password: false,
             unlocking: false,
             error_note: None,
+            restore_open: false,
+            restore_dir_input,
+            restore_pass_input,
+            restore_busy: false,
+            restore_note: None,
             _subscription: sub,
         }
     }
@@ -224,6 +246,95 @@ impl VaultGateHost {
                     }
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn submit_local_restore(&mut self, cx: &mut Context<Self>) {
+        let GatePhase::Locked(st) = &mut self.phase else {
+            return;
+        };
+        if st.restore_busy {
+            return;
+        }
+        let dir = st.restore_dir_input.read(cx).value().trim().to_owned();
+        let pass = st.restore_pass_input.read(cx).value().to_string();
+        let lang = self.language;
+        if dir.is_empty() || pass.chars().count() < 10 {
+            st.restore_note = Some((
+                BadgeTone::Warning,
+                tr(
+                    lang,
+                    "Enter backup folder and passphrase (>= 10 chars).",
+                    "请填写备份目录和至少 10 位备份口令。",
+                )
+                .to_owned(),
+            ));
+            cx.notify();
+            return;
+        }
+        st.restore_busy = true;
+        st.restore_note = Some((
+            BadgeTone::Info,
+            tr(lang, "Decrypting latest snapshot...", "正在解密并校验最新快照…").to_owned(),
+        ));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let be = mail_protocol::backup_backends::LocalBackupBackend::new(
+                        std::path::PathBuf::from(dir),
+                    )?;
+                    let snaps = mail_app_host::backup_manager::list_snapshots_with_backend(&be, &pass)?;
+                    let latest = snaps
+                        .first()
+                        .ok_or_else(|| "No snapshots found in backup directory.".to_owned())?;
+                    let target_dir = LocalMailVault::default_os_data_dir();
+                    let boot_path = mail_platform::bootstrap::bootstrap_config_path();
+                    let prog = Arc::new(std::sync::Mutex::new(
+                        mail_app_host::backup_manager::BackupProgress::default(),
+                    ));
+                    mail_app_host::backup_manager::stage_restore_with_backend(
+                        &be,
+                        &pass,
+                        &latest.storage_key,
+                        &target_dir,
+                        &mail_platform::keyring::PlatformKeyring,
+                        Some(&boot_path),
+                        &prog,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |host, cx| {
+                let lang = host.language;
+                if let GatePhase::Locked(st) = &mut host.phase {
+                    st.restore_busy = false;
+                    match res {
+                        Ok(rep) => {
+                            st.restore_note = Some((
+                                BadgeTone::Success,
+                                if lang.is_zh() {
+                                    format!(
+                                        "已就绪：快照 {}（{} 个文件），请重启 Tmail 自动激活！",
+                                        rep.snapshot_id, rep.files_restored
+                                    )
+                                } else {
+                                    format!(
+                                        "Snapshot {} staged ({} files). Restart Tmail to activate!",
+                                        rep.snapshot_id, rep.files_restored
+                                    )
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            st.restore_note = Some((BadgeTone::Danger, e));
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -405,6 +516,26 @@ impl Render for VaultGateHost {
                                     .gap(p.sp(8.0))
                                     .child(
                                         div()
+                                            .id("vault-unlock-restore-toggle")
+                                            .px(p.sp(8.0))
+                                            .py(p.sp(4.0))
+                                            .rounded(p.r_md)
+                                            .bg(p.subtle_fill)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .text_size(p.sp(11.0))
+                                            .text_color(p.text_secondary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|host, _, _, cx| {
+                                                if let GatePhase::Locked(st) = &mut host.phase {
+                                                    st.restore_open = !st.restore_open;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(tr(self.language, "Restore Backup…", "从备份恢复…")),
+                                    )
+                                    .child(
+                                        div()
                                             .id("vault-unlock-lang")
                                             .px(p.sp(8.0))
                                             .py(p.sp(4.0))
@@ -454,7 +585,70 @@ impl Render for VaultGateHost {
                                                 tr(self.language, "Unlock Vault", "解锁保险库")
                                             }),
                                     ),
-                            ),
+                            )
+                            .when(st.restore_open, |d| {
+                                d.child(
+                                    div()
+                                        .pt(p.sp(10.0))
+                                        .border_t_1()
+                                        .border_color(p.border_subtle)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(p.sp(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(p.sp(11.5))
+                                                .text_color(p.text_secondary)
+                                                .child(tr(
+                                                    self.language,
+                                                    "Restore latest encrypted snapshot from local backup folder:",
+                                                    "从本地备份目录恢复最新加密快照：",
+                                                )),
+                                        )
+                                        .child(Input::new(&st.restore_dir_input).small())
+                                        .child(Input::new(&st.restore_pass_input).small())
+                                        .when_some(st.restore_note.as_ref(), |dd, (tone, msg)| {
+                                            let (bg, fg, bdr) = p.badge_colors(*tone);
+                                            dd.child(
+                                                div()
+                                                    .p(p.sp(8.0))
+                                                    .rounded(p.r_sm)
+                                                    .bg(bg)
+                                                    .border_1()
+                                                    .border_color(bdr)
+                                                    .text_size(p.sp(11.0))
+                                                    .text_color(fg)
+                                                    .child(msg.clone()),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_end()
+                                                .child(
+                                                    div()
+                                                        .id("btn-vault-restore-go")
+                                                        .px(p.sp(10.0))
+                                                        .py(p.sp(5.0))
+                                                        .rounded(p.r_md)
+                                                        .bg(p.selected)
+                                                        .border_1()
+                                                        .border_color(p.accent)
+                                                        .text_size(p.sp(11.5))
+                                                        .text_color(p.accent)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|host, _, _, cx| {
+                                                            host.submit_local_restore(cx);
+                                                        }))
+                                                        .child(if st.restore_busy {
+                                                            tr(self.language, "Restoring…", "恢复中…")
+                                                        } else {
+                                                            tr(self.language, "Stage Latest Snapshot", "解密并准备恢复")
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                     .into_any_element()
             }

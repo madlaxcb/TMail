@@ -4146,6 +4146,15 @@ fn resolve_data_dir() -> PathBuf {
     if let Some(explicit) = std::env::var_os("TMAIL_DATA_DIR") {
         return PathBuf::from(explicit);
     }
+    let boot = mail_platform::bootstrap::load_bootstrap_config();
+    if let Some(custom) = boot
+        .custom_data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(custom);
+    }
     if let Ok(cwd) = std::env::current_dir() {
         let local_cache = cwd.join(".cache");
         if local_cache.is_dir() {
@@ -4871,6 +4880,579 @@ impl LocalMailVault {
         }
         Ok(fired)
     }
+
+    // ========================================================================
+    // V2.9.0: End-to-End Encrypted Backup, Data Directory, Logging, Cache & Reset
+    // ========================================================================
+
+    /// Returns the active vault data directory path.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Returns the platform default data directory (ignoring any custom override).
+    pub fn default_os_data_dir() -> PathBuf {
+        persistent_os_data_dir()
+    }
+
+    /// Saves one AEAD-encrypted backup secret slot (`passphrase`, `s3_secret_key`, `webdav_password`)
+    /// into `app_secrets` and updates the corresponding `has_*` boolean flag in settings.
+    pub fn save_backup_secret(&self, slot: &str, value: &str) -> Result<(), String> {
+        let secret_key = match slot {
+            "passphrase" => "backup_passphrase",
+            "s3_secret_key" => "backup_s3_secret_key",
+            "webdav_password" => "backup_webdav_password",
+            other => return Err(format!("unknown backup secret slot `{other}`")),
+        };
+        let mut settings = self.load_settings();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if value.is_empty() {
+            guard.db.delete_app_secret(secret_key)?;
+            match slot {
+                "passphrase" => settings.backup.has_passphrase = false,
+                "s3_secret_key" => settings.backup.s3_has_secret_key = false,
+                "webdav_password" => settings.backup.webdav_has_password = false,
+                _ => {}
+            }
+        } else {
+            guard.db.store_app_secret(
+                &self.oauth_key,
+                secret_key,
+                value.as_bytes(),
+                now_epoch_ms(),
+            )?;
+            match slot {
+                "passphrase" => settings.backup.has_passphrase = true,
+                "s3_secret_key" => settings.backup.s3_has_secret_key = true,
+                "webdav_password" => settings.backup.webdav_has_password = true,
+                _ => {}
+            }
+        }
+        guard.db.save_app_settings(&settings, now_epoch_ms())?;
+        Ok(())
+    }
+
+    /// Loads decrypted backup secrets transiently into memory for backup/restore operations.
+    pub fn load_backup_secrets(&self) -> crate::backup_manager::BackupSecrets {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let load = |k: &str| -> String {
+            guard
+                .db
+                .load_app_secret(&self.oauth_key, k)
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default()
+        };
+        crate::backup_manager::BackupSecrets {
+            passphrase: load("backup_passphrase"),
+            s3_secret_key: load("backup_s3_secret_key"),
+            webdav_password: load("backup_webdav_password"),
+        }
+    }
+
+    /// Builds a ledger callback recording outbound S3/WebDAV operations under `EgressCategory::CloudBackup`.
+    pub fn make_backup_ledger_callback(
+        &self,
+    ) -> mail_protocol::backup_backends::BackupLedgerCallback {
+        let inner = Arc::clone(&self.inner);
+        Arc::new(move |host: &str, reason: &str, bytes_sent: u64, allowed: bool| {
+            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_epoch_ms(),
+                category: EgressCategory::CloudBackup,
+                target_host: host.to_owned(),
+                reason: reason.to_owned(),
+                bytes_sent,
+                allowed,
+            });
+        })
+    }
+
+    /// Tests connectivity to the specified backup backend.
+    pub fn test_backup_connection(
+        &self,
+        cfg: &mail_core::domain::BackupConfig,
+        secrets: &crate::backup_manager::BackupSecrets,
+    ) -> Result<String, String> {
+        let cb = self.make_backup_ledger_callback();
+        crate::backup_manager::test_backup_backend_connection(cfg, secrets, Some(cb))
+    }
+
+    /// Takes a WAL-checkpointed consistent staging copy under a brief lock, then performs
+    /// deduplicated encrypted backup upload without holding the vault mutex.
+    pub fn run_backup_now(
+        &self,
+        cfg: &mail_core::domain::BackupConfig,
+        secrets: &crate::backup_manager::BackupSecrets,
+        progress: Arc<Mutex<crate::backup_manager::BackupProgress>>,
+    ) -> Result<crate::backup_manager::BackupRunReport, String> {
+        let staging_dir = self
+            .data_dir
+            .join("tmp")
+            .join(format!("backup-snap-{}", next_unique_id("bk")));
+        std::fs::create_dir_all(&staging_dir)
+            .map_err(|e| format!("create backup staging dir failed: {e}"))?;
+
+        let (staged_files, account_count, uses_master_pw) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.db.checkpoint_wal_truncate()?;
+            guard.blobs.checkpoint_all_account_dbs()?;
+
+            let mut files: Vec<(String, PathBuf)> = Vec::new();
+            let acct_count = guard.db.list_accounts().map(|a| a.len()).unwrap_or(0);
+
+            // Copy primary SQLCipher DB and vault metadata.
+            if self.db_path.is_file() {
+                let dst = staging_dir.join("tmail.db");
+                std::fs::copy(&self.db_path, &dst)
+                    .map_err(|e| format!("stage tmail.db failed: {e}"))?;
+                files.push(("tmail.db".to_owned(), dst));
+            }
+            let meta_src = self.data_dir.join("vault_meta.json");
+            if meta_src.is_file() {
+                let dst = staging_dir.join("vault_meta.json");
+                std::fs::copy(&meta_src, &dst)
+                    .map_err(|e| format!("stage vault_meta.json failed: {e}"))?;
+                files.push(("vault_meta.json".to_owned(), dst));
+            }
+            let uses_mp = std::fs::read_to_string(&meta_src)
+                .ok()
+                .is_some_and(|s| {
+                    s.contains("\"user_configured\": true")
+                        || s.contains("\"user_configured\":true")
+                });
+
+            // Copy per-account small-blob SQLCipher DBs.
+            if let Ok(entries) = std::fs::read_dir(&self.blobs_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("acct_") && name.ends_with(".db") && path.is_file() {
+                        let dst_dir = staging_dir.join("blobs");
+                        let _ = std::fs::create_dir_all(&dst_dir);
+                        let dst = dst_dir.join(&name);
+                        std::fs::copy(&path, &dst)
+                            .map_err(|e| format!("stage {name} failed: {e}"))?;
+                        files.push((format!("blobs/{name}"), dst));
+                    }
+                }
+            }
+            (files, acct_count, uses_mp)
+        };
+
+        // Collect immutable large/legacy objects (and optional quarantine) without holding the lock.
+        let mut all_files = staged_files;
+        crate::backup_manager::collect_dir_files_recursive(
+            &self.blobs_dir.join("objects"),
+            "blobs/objects",
+            &mut all_files,
+        );
+        if cfg.include_quarantine {
+            crate::backup_manager::collect_dir_files_recursive(
+                &self.blobs_dir.join("quarantine"),
+                "blobs/quarantine",
+                &mut all_files,
+            );
+        }
+
+        let ledger_cb = self.make_backup_ledger_callback();
+        let backend = crate::backup_manager::build_backend_with_secrets(cfg, secrets, Some(ledger_cb))?;
+        let res = crate::backup_manager::run_backup_with_backend(
+            &*backend,
+            &self.master_key,
+            &secrets.passphrase,
+            Argon2Params::default(),
+            &all_files,
+            account_count,
+            cfg.include_quarantine,
+            uses_master_pw,
+            cfg.retention_count,
+            &progress,
+        );
+        let _ = std::fs::remove_dir_all(&staging_dir);
+
+        match &res {
+            Ok(rep) => {
+                let mut settings = self.load_settings();
+                settings.backup.last_backup_at_ms = Some(now_epoch_ms());
+                settings.backup.last_backup_snapshot_id = Some(rep.snapshot_id.clone());
+                settings.backup.last_backup_status = Some(format!(
+                    "OK: {} files, {} uploaded, {} reused",
+                    rep.file_count, rep.uploaded_chunks, rep.reused_chunks
+                ));
+                let _ = self.save_settings(&settings);
+                mail_core::app_log::log_info(
+                    "backup",
+                    &format!(
+                        "snapshot {} created ({} files, {} uploaded, {} reused)",
+                        rep.snapshot_id, rep.file_count, rep.uploaded_chunks, rep.reused_chunks
+                    ),
+                );
+            }
+            Err(e) => {
+                let mut settings = self.load_settings();
+                settings.backup.last_backup_status = Some(format!("ERR: {e}"));
+                let _ = self.save_settings(&settings);
+                mail_core::app_log::log_error("backup", &format!("backup failed: {e}"));
+            }
+        }
+        res
+    }
+
+    pub fn list_backup_snapshots(
+        &self,
+        cfg: &mail_core::domain::BackupConfig,
+        secrets: &crate::backup_manager::BackupSecrets,
+    ) -> Result<Vec<mail_storage::backup_format::BackupSnapshotSummary>, String> {
+        let cb = self.make_backup_ledger_callback();
+        let backend = crate::backup_manager::build_backend_with_secrets(cfg, secrets, Some(cb))?;
+        crate::backup_manager::list_snapshots_with_backend(&*backend, &secrets.passphrase)
+    }
+
+    pub fn verify_backup_snapshot(
+        &self,
+        cfg: &mail_core::domain::BackupConfig,
+        secrets: &crate::backup_manager::BackupSecrets,
+        storage_key: &str,
+    ) -> Result<crate::backup_manager::BackupVerifyReport, String> {
+        let cb = self.make_backup_ledger_callback();
+        let backend = crate::backup_manager::build_backend_with_secrets(cfg, secrets, Some(cb))?;
+        crate::backup_manager::verify_snapshot_with_backend(
+            &*backend,
+            &secrets.passphrase,
+            storage_key,
+        )
+    }
+
+    pub fn delete_backup_snapshot(
+        &self,
+        cfg: &mail_core::domain::BackupConfig,
+        secrets: &crate::backup_manager::BackupSecrets,
+        storage_key: &str,
+    ) -> Result<(usize, usize), String> {
+        let cb = self.make_backup_ledger_callback();
+        let backend = crate::backup_manager::build_backend_with_secrets(cfg, secrets, Some(cb))?;
+        crate::backup_manager::delete_snapshot_with_backend(
+            &*backend,
+            &secrets.passphrase,
+            storage_key,
+        )
+    }
+
+    pub fn stage_restore_snapshot(
+        &self,
+        cfg: &mail_core::domain::BackupConfig,
+        secrets: &crate::backup_manager::BackupSecrets,
+        storage_key: &str,
+        progress: Arc<Mutex<crate::backup_manager::BackupProgress>>,
+    ) -> Result<crate::backup_manager::StageRestoreReport, String> {
+        let cb = self.make_backup_ledger_callback();
+        let backend = crate::backup_manager::build_backend_with_secrets(cfg, secrets, Some(cb))?;
+        let boot_path = mail_platform::bootstrap::bootstrap_config_path();
+        crate::backup_manager::stage_restore_with_backend(
+            &*backend,
+            &secrets.passphrase,
+            storage_key,
+            &self.data_dir,
+            &PlatformKeyring,
+            Some(&boot_path),
+            &progress,
+        )
+    }
+
+    /// Computes live disk usage breakdown for the Data Directory & Maintenance settings card.
+    pub fn data_dir_overview(&self) -> DataDirOverview {
+        let boot = mail_platform::bootstrap::load_bootstrap_config();
+        let log_dir = mail_platform::bootstrap::resolve_log_dir(&boot);
+        let log_stats = mail_core::app_log::compute_log_dir_stats(&log_dir);
+        let st = self.blob_storage_stats();
+        let main_db_bytes = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
+            + std::fs::metadata(self.db_path.with_file_name("tmail.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        let tmp_dir = self.data_dir.join("tmp");
+        let tmp_cache_bytes = dir_total_bytes(&tmp_dir);
+        DataDirOverview {
+            data_dir: self.data_dir.clone(),
+            default_data_dir: persistent_os_data_dir(),
+            is_custom_dir: boot.custom_data_dir.is_some(),
+            log_dir,
+            log_enabled: boot.log_enabled,
+            log_level: boot.log_level,
+            log_retention_days: boot.log_retention_days,
+            log_file_count: log_stats.file_count,
+            log_total_bytes: log_stats.total_bytes,
+            main_db_bytes,
+            account_blob_db_bytes: st.account_db_bytes,
+            large_blob_bytes: st.bucketed_file_bytes + st.legacy_flat_file_bytes,
+            quarantine_bytes: st.quarantine_file_bytes,
+            tmp_cache_bytes,
+        }
+    }
+
+    /// Safely checkpoints SQLCipher databases, copies vault data to `new_dir`, verifies
+    /// writability, and persists `custom_data_dir` in `bootstrap.json` (takes effect on restart).
+    pub fn migrate_data_dir_to(
+        &self,
+        new_dir: &Path,
+        copy_existing: bool,
+    ) -> Result<DataDirMigrationReport, String> {
+        let target = new_dir.to_path_buf();
+        if target.as_os_str().is_empty() {
+            return Err("Target directory path is empty.".to_owned());
+        }
+        if target == self.data_dir {
+            return Err("Target directory is identical to current data directory.".to_owned());
+        }
+        std::fs::create_dir_all(&target)
+            .map_err(|e| format!("create target dir `{}` failed: {e}", target.display()))?;
+        let canon_src = std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
+        let canon_dst = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        if canon_dst.starts_with(&canon_src) || canon_src.starts_with(&canon_dst) {
+            return Err("Cannot nest current and target data directories inside each other.".to_owned());
+        }
+        let probe = target.join(".tmail-write-probe");
+        std::fs::write(&probe, b"ok").map_err(|e| format!("Target directory not writable: {e}"))?;
+        let _ = std::fs::remove_file(&probe);
+
+        let mut files_copied = 0usize;
+        let mut bytes_copied = 0u64;
+        if copy_existing {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.db.checkpoint_wal_truncate()?;
+            guard.blobs.checkpoint_all_account_dbs()?;
+            copy_dir_skip_tmp(&self.data_dir, &target, &mut files_copied, &mut bytes_copied)
+                .map_err(|e| format!("copy vault files failed: {e}"))?;
+        }
+
+        let mut boot = mail_platform::bootstrap::load_bootstrap_config();
+        boot.custom_data_dir = Some(target.to_string_lossy().into_owned());
+        mail_platform::bootstrap::save_bootstrap_config(&boot)?;
+
+        Ok(DataDirMigrationReport {
+            previous_dir: self.data_dir.clone(),
+            new_dir: target,
+            files_copied,
+            bytes_copied,
+            requires_restart: true,
+        })
+    }
+
+    /// Clears `custom_data_dir` in `bootstrap.json` so next launch uses the OS default path.
+    pub fn reset_custom_data_dir(&self) -> Result<PathBuf, String> {
+        let mut boot = mail_platform::bootstrap::load_bootstrap_config();
+        boot.custom_data_dir = None;
+        mail_platform::bootstrap::save_bootstrap_config(&boot)?;
+        Ok(persistent_os_data_dir())
+    }
+
+    /// Safely clears temporary caches, stale `.tmp` files, orphan blobs, and WAL slack
+    /// without deleting any messages, accounts, drafts, or settings.
+    pub fn clear_caches_now(&self, clear_logs: bool) -> Result<CacheClearReport, String> {
+        let mut tmp_bytes_freed = 0u64;
+        let mut tmp_files_removed = 0usize;
+        let tmp_dir = self.data_dir.join("tmp");
+        if tmp_dir.is_dir() {
+            tmp_bytes_freed = dir_total_bytes(&tmp_dir);
+            if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let ok = if p.is_dir() {
+                        std::fs::remove_dir_all(&p).is_ok()
+                    } else {
+                        std::fs::remove_file(&p).is_ok()
+                    };
+                    if ok {
+                        tmp_files_removed += 1;
+                    }
+                }
+            }
+        }
+        let orphan_tmps = remove_stale_tmp_files(&self.blobs_dir);
+        tmp_files_removed += orphan_tmps.0;
+        tmp_bytes_freed = tmp_bytes_freed.saturating_add(orphan_tmps.1);
+
+        let blob_gc = self.gc_and_vacuum_all_blobs(256).unwrap_or_default();
+        let db_reclaimed_bytes = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
+                + std::fs::metadata(self.db_path.with_file_name("tmail.db-wal"))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+            let _ = guard.db.checkpoint_wal_truncate();
+            let _ = guard.db.optimize_stats();
+            let _ = guard.db.shrink_memory();
+            let after = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
+                + std::fs::metadata(self.db_path.with_file_name("tmail.db-wal"))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+            before.saturating_sub(after)
+        };
+
+        let (log_files_removed, log_bytes_freed) = if clear_logs {
+            let boot = mail_platform::bootstrap::load_bootstrap_config();
+            let log_dir = mail_platform::bootstrap::resolve_log_dir(&boot);
+            mail_core::app_log::clear_log_files(&log_dir)
+        } else {
+            (0, 0)
+        };
+
+        Ok(CacheClearReport {
+            tmp_files_removed,
+            tmp_bytes_freed,
+            orphan_blobs_removed: blob_gc.orphan_rows_deleted,
+            blob_bytes_reclaimed: blob_gc.bytes_before.saturating_sub(blob_gc.bytes_after),
+            db_wal_bytes_reclaimed: db_reclaimed_bytes,
+            log_files_removed,
+            log_bytes_freed,
+        })
+    }
+
+    /// Resets `AppSettingsRecord` to defaults while keeping all accounts, mail, PIM, and keys intact.
+    pub fn reset_settings_only(&self) -> Result<AppSettingsRecord, String> {
+        // Preserve current language so user isn't abruptly kicked out of their reading language.
+        let defaults = AppSettingsRecord {
+            language: self.load_settings().language,
+            ..Default::default()
+        };
+        self.save_settings(&defaults)?;
+        Ok(defaults)
+    }
+
+    /// Queues an atomic pre-vault factory reset inside `bootstrap.json` to run on next launch.
+    pub fn schedule_factory_reset(
+        &self,
+        clear_logs: bool,
+        reset_custom_dir: bool,
+    ) -> Result<(), String> {
+        let mut boot = mail_platform::bootstrap::load_bootstrap_config();
+        boot.pending_reset = Some(mail_platform::bootstrap::PendingResetOp {
+            target_data_dir: self.data_dir.to_string_lossy().into_owned(),
+            clear_keyring: true,
+            clear_logs,
+            reset_custom_dir,
+        });
+        mail_platform::bootstrap::save_bootstrap_config(&boot)
+    }
+}
+
+/// Summary of active data/log directories and disk usage breakdown.
+#[derive(Debug, Clone, Default)]
+pub struct DataDirOverview {
+    pub data_dir: PathBuf,
+    pub default_data_dir: PathBuf,
+    pub is_custom_dir: bool,
+    pub log_dir: PathBuf,
+    pub log_enabled: bool,
+    pub log_level: String,
+    pub log_retention_days: u16,
+    pub log_file_count: usize,
+    pub log_total_bytes: u64,
+    pub main_db_bytes: u64,
+    pub account_blob_db_bytes: u64,
+    pub large_blob_bytes: u64,
+    pub quarantine_bytes: u64,
+    pub tmp_cache_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DataDirMigrationReport {
+    pub previous_dir: PathBuf,
+    pub new_dir: PathBuf,
+    pub files_copied: usize,
+    pub bytes_copied: u64,
+    pub requires_restart: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CacheClearReport {
+    pub tmp_files_removed: usize,
+    pub tmp_bytes_freed: u64,
+    pub orphan_blobs_removed: usize,
+    pub blob_bytes_reclaimed: u64,
+    pub db_wal_bytes_reclaimed: u64,
+    pub log_files_removed: usize,
+    pub log_bytes_freed: u64,
+}
+
+impl CacheClearReport {
+    pub fn total_bytes_freed(&self) -> u64 {
+        self.tmp_bytes_freed
+            .saturating_add(self.blob_bytes_reclaimed)
+            .saturating_add(self.db_wal_bytes_reclaimed)
+            .saturating_add(self.log_bytes_freed)
+    }
+}
+
+fn dir_total_bytes(root: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total = total.saturating_add(dir_total_bytes(&p));
+        } else if let Ok(m) = entry.metadata() {
+            total = total.saturating_add(m.len());
+        }
+    }
+    total
+}
+
+fn remove_stale_tmp_files(root: &Path) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let sub = remove_stale_tmp_files(&p);
+            count += sub.0;
+            freed = freed.saturating_add(sub.1);
+        } else if p.is_file() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.ends_with(".tmp") {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&p).is_ok() {
+                    count += 1;
+                    freed = freed.saturating_add(len);
+                }
+            }
+        }
+    }
+    (count, freed)
+}
+
+fn copy_dir_skip_tmp(
+    src: &Path,
+    dst: &Path,
+    files_copied: &mut usize,
+    bytes_copied: &mut u64,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s == "tmp" || name_s.ends_with(".tmp") || name_s.ends_with("-wal") || name_s.ends_with("-shm") {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(name);
+        if src_path.is_dir() {
+            copy_dir_skip_tmp(&src_path, &dst_path, files_copied, bytes_copied)?;
+        } else if src_path.is_file() {
+            let n = std::fs::copy(&src_path, &dst_path)?;
+            *files_copied += 1;
+            *bytes_copied = bytes_copied.saturating_add(n);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5737,5 +6319,94 @@ mod tests {
         assert_eq!(vault.blob_storage_stats().account_db_count, total_accts - 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_backup_dedup_restore_cache_clear_and_reset_settings_work_e2e() {
+        let root = std::env::temp_dir().join(format!("tmail-bk-e2e-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let backup_dir = root.join("backup");
+        let restore_target = root.join("restored-data");
+        let kr1 = MemoryKeyring::new(true);
+        let vault = LocalMailVault::open_with_backend(data_dir.clone(), kr1.clone(), None)
+            .expect("open vault");
+        let orig_accounts = vault.list_accounts().unwrap();
+        assert!(!orig_accounts.is_empty());
+
+        // Persist backup secrets via AEAD app_secrets.
+        vault.save_backup_secret("passphrase", "e2e-backup-secret-123").unwrap();
+        let loaded_secrets = vault.load_backup_secrets();
+        assert_eq!(loaded_secrets.passphrase, "e2e-backup-secret-123");
+
+        let cfg = mail_core::domain::BackupConfig {
+            target_kind: mail_core::domain::BackupTargetKind::Local,
+            local_dir: backup_dir.to_string_lossy().into_owned(),
+            retention_count: 2,
+            ..Default::default()
+        };
+
+        // First backup uploads chunks.
+        let prog = Arc::new(Mutex::new(crate::backup_manager::BackupProgress::default()));
+        let rep1 = vault.run_backup_now(&cfg, &loaded_secrets, Arc::clone(&prog)).unwrap();
+        assert!(rep1.file_count >= 2 && rep1.uploaded_chunks >= 1);
+
+        // Second immediate backup reuses unchanged chunks (deduplication).
+        let rep2 = vault.run_backup_now(&cfg, &loaded_secrets, Arc::clone(&prog)).unwrap();
+        assert!(rep2.reused_chunks >= 1);
+
+        // List & verify snapshot.
+        let snaps = vault.list_backup_snapshots(&cfg, &loaded_secrets).unwrap();
+        assert_eq!(snaps.len(), 2);
+        let ver = vault
+            .verify_backup_snapshot(&cfg, &loaded_secrets, &snaps[0].storage_key)
+            .unwrap();
+        assert_eq!(ver.missing_chunks, 0);
+        assert_eq!(ver.corrupt_chunks, 0);
+
+        // Restore into a completely fresh directory + empty keyring!
+        let kr2 = MemoryKeyring::new(true);
+        let be = mail_protocol::backup_backends::LocalBackupBackend::new(backup_dir.clone()).unwrap();
+        let boot_cfg = root.join("bootstrap.json");
+        let st_rep = crate::backup_manager::stage_restore_with_backend(
+            &be,
+            "e2e-backup-secret-123",
+            &snaps[0].storage_key,
+            &restore_target,
+            &kr2,
+            Some(&boot_cfg),
+            &prog,
+        )
+        .unwrap();
+        assert_eq!(st_rep.files_restored, rep2.file_count);
+        let boot_note = mail_platform::bootstrap::apply_pending_bootstrap_ops_at(
+            &boot_cfg,
+            &kr2,
+            mail_storage::crypto::KEYRING_SERVICE,
+            mail_storage::crypto::KEYRING_ACCOUNT,
+        )
+        .unwrap();
+        assert!(boot_note.is_some());
+
+        let reopened = LocalMailVault::open_with_backend(restore_target.clone(), kr2, None)
+            .expect("open restored vault on fresh keyring");
+        assert_eq!(reopened.list_accounts().unwrap().len(), orig_accounts.len());
+
+        // Clear caches removes tmp files cleanly without harming data.
+        let tmp_dir = vault.data_dir().join("tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("junk.bin"), vec![1u8; 4096]).unwrap();
+        let clear = vault.clear_caches_now(false).unwrap();
+        assert!(clear.tmp_bytes_freed >= 4096);
+        assert_eq!(vault.list_accounts().unwrap().len(), orig_accounts.len());
+
+        // Reset settings keeps accounts intact.
+        let mut s = vault.load_settings();
+        s.dark_mode = true;
+        vault.save_settings(&s).unwrap();
+        let reset_s = vault.reset_settings_only().unwrap();
+        assert!(!reset_s.dark_mode);
+        assert_eq!(vault.list_accounts().unwrap().len(), orig_accounts.len());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

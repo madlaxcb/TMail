@@ -1166,6 +1166,42 @@ impl TmailShell {
         part_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let attachment_id = format!("{message_id}-{part_id}");
+        let is_scanning = self.scanning_attachments.contains(&attachment_id);
+        let meta = self
+            .active_attachments
+            .iter()
+            .find(|a| a.part_id == part_id)
+            .cloned();
+        let scan_state = meta
+            .as_ref()
+            .map(|m| m.scan_state)
+            .unwrap_or(mail_core::ScanState::Unscanned);
+        if is_scanning || scan_state != mail_core::ScanState::EngineVerifiedNoDetection {
+            self.pending_save_confirm = Some(super::PendingSaveConfirmation {
+                attachment_id,
+                message_id: message_id.to_owned(),
+                part_id: part_id.to_owned(),
+                filename: meta
+                    .map(|m| m.filename)
+                    .unwrap_or_else(|| "calendar.ics".to_owned()),
+                bytes: Vec::new(),
+                scan_state,
+                is_scanning,
+                action_kind: super::PendingAttachmentActionKind::ImportIcs,
+            });
+            cx.notify();
+            return;
+        }
+        self.execute_import_ics_attachment_now(message_id, part_id, cx);
+    }
+
+    pub(crate) fn execute_import_ics_attachment_now(
+        &mut self,
+        message_id: &str,
+        part_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.settings.language;
         match self
             .vault
@@ -1191,6 +1227,42 @@ impl TmailShell {
     }
 
     pub(crate) fn import_vcf_attachment_action(
+        &mut self,
+        message_id: &str,
+        part_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let attachment_id = format!("{message_id}-{part_id}");
+        let is_scanning = self.scanning_attachments.contains(&attachment_id);
+        let meta = self
+            .active_attachments
+            .iter()
+            .find(|a| a.part_id == part_id)
+            .cloned();
+        let scan_state = meta
+            .as_ref()
+            .map(|m| m.scan_state)
+            .unwrap_or(mail_core::ScanState::Unscanned);
+        if is_scanning || scan_state != mail_core::ScanState::EngineVerifiedNoDetection {
+            self.pending_save_confirm = Some(super::PendingSaveConfirmation {
+                attachment_id,
+                message_id: message_id.to_owned(),
+                part_id: part_id.to_owned(),
+                filename: meta
+                    .map(|m| m.filename)
+                    .unwrap_or_else(|| "contacts.vcf".to_owned()),
+                bytes: Vec::new(),
+                scan_state,
+                is_scanning,
+                action_kind: super::PendingAttachmentActionKind::ImportVcf,
+            });
+            cx.notify();
+            return;
+        }
+        self.execute_import_vcf_attachment_now(message_id, part_id, cx);
+    }
+
+    pub(crate) fn execute_import_vcf_attachment_now(
         &mut self,
         message_id: &str,
         part_id: &str,

@@ -787,6 +787,22 @@ impl EncryptedBlobStore {
         Ok(touched)
     }
 
+    /// Returns the root directory containing `acct_*.db`, `objects/`, and `quarantine/`.
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Flushes and truncates WAL files on all currently open account small-blob databases
+    /// before taking a consistent snapshot copy or migrating the data directory.
+    pub fn checkpoint_all_account_dbs(&self) -> Result<(), String> {
+        let handles = self.db_handles.lock().unwrap_or_else(|e| e.into_inner());
+        for (hash, conn) in handles.iter() {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| format!("checkpoint blob DB acct_{hash} failed: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Inspects disk layout directly to summarize tiered storage footprint.
     pub fn storage_stats(&self) -> BlobStorageStats {
         let mut stats = BlobStorageStats::default();

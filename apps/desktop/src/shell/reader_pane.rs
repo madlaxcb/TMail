@@ -23,12 +23,11 @@ use gpui_component::input::Input;
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use mail_core::domain::{PendingActionKind, SpamRuleKind};
-use mail_core::presentation::{BadgeTone, scan_state_label, tr};
+use mail_core::presentation::{BadgeTone, tr};
 use mail_core::presentation::tokens::LAYOUT;
 use mail_core::{EscapeHatchReason, RenderStage, ScanState};
 use mail_protocol::dkim::DkimVerifyStatus;
 use mail_protocol::privacy_proxy::{extract_origin, is_shared_cdn_host};
-use mail_security::attachment_policy::OpenPolicyDecision;
 use mail_security::openpgp::SignatureAuditStatus;
 use mail_security::phishing::inspect_sender_headers;
 use mail_security::spam_filter::SpamVerdict;
@@ -1756,10 +1755,14 @@ impl TmailShell {
                 let att_id = format!("{msg_id_for_att}-{}", att.part_id);
                 let att_id_scan = att_id.clone();
                 let att_id_open = att_id.clone();
+                let msg_id_open = msg_id_for_att.clone();
+                let part_id_open = att.part_id.clone();
                 let msg_id_save = msg_id_for_att.clone();
                 let part_id_save = att.part_id.clone();
                 let is_infected = att.scan_state == ScanState::Infected;
-                let att_scan_state = att.scan_state;
+                let is_scanning = self.scanning_attachments.contains(&att_id);
+                let is_previewing_pdf =
+                    self.previewing_pdf_attachment.as_deref() == Some(att_id.as_str());
                 let action_btn = if is_infected {
                     div()
                         .id(("att-sec-center", idx))
@@ -1791,49 +1794,12 @@ impl TmailShell {
                         .text_color(p.text_primary)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let cur_lang = this.settings.language;
-                            match this.vault.evaluate_attachment_open(&att_id_open) {
-                                Ok(OpenPolicyDecision::BlockedInfected { reason })
-                                | Ok(OpenPolicyDecision::SanitizedWorkerOrTextOnly { reason })
-                                | Ok(OpenPolicyDecision::SaveOnlyWithConfirmation { reason }) => {
-                                    this.status_note = if cur_lang.is_zh() {
-                                        format!("打开校验拦截：{reason}")
-                                    } else {
-                                        reason
-                                    };
-                                }
-                                Ok(OpenPolicyDecision::Allowed { caution }) => {
-                                    this.status_note = match caution {
-                                        Some(msg) if att_scan_state != ScanState::EngineVerifiedNoDetection => {
-                                            if cur_lang.is_zh() {
-                                                format!(
-                                                    "打开校验提醒：附件当前状态为「{}」（未经杀毒引擎验证），请先点击「扫描」后再打开或导出。",
-                                                    scan_state_label(cur_lang, att_scan_state)
-                                                )
-                                            } else {
-                                                format!(
-                                                    "Open check caution: {msg}. Click Scan first before opening or exporting."
-                                                )
-                                            }
-                                        }
-                                        Some(msg) => msg,
-                                        None => tr(
-                                            cur_lang,
-                                            "Attachment passed open policy check (sandboxed export ready).",
-                                            "打开校验通过（已通过引擎验证，可安全另存导出）。",
-                                        )
-                                        .to_owned(),
-                                    };
-                                }
-                                Err(e) => {
-                                    this.status_note = if cur_lang.is_zh() {
-                                        format!("打开校验失败：{e}")
-                                    } else {
-                                        format!("Policy check note: {e}")
-                                    };
-                                }
-                            }
-                            cx.notify();
+                            this.open_attachment_policy_check_modal(
+                                &msg_id_open,
+                                &part_id_open,
+                                &att_id_open,
+                                cx,
+                            );
                         }))
                         .child(tr(lang, "Open Check", "打开校验"))
                 };
@@ -1843,41 +1809,19 @@ impl TmailShell {
                     .px(p.sp(7.0))
                     .py(p.sp(3.0))
                     .rounded(p.r_sm)
-                    .bg(p.subtle_fill)
+                    .bg(if is_scanning { p.selected } else { p.subtle_fill })
                     .text_size(p.sp(11.0))
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match this.vault.scan_attachment_now(&att_id_scan) {
-                            Ok(rep) => {
-                                this.active_attachments =
-                                    load_attachment_metas(&this.vault, &this.selected_msg_id);
-                                this.quarantine_entries = this
-                                    .vault
-                                    .list_quarantined_attachments()
-                                    .unwrap_or_default();
-                                this.reload_messages_from_vault(cx);
-                                this.status_note = if this.settings.language.is_zh() {
-                                    format!(
-                                        "附件扫描完成（{}）：{}",
-                                        scan_state_label(this.settings.language, rep.state),
-                                        rep.detail
-                                    )
-                                } else {
-                                    format!("Scan {:?}: {}", rep.state, rep.detail)
-                                };
-                            }
-                            Err(e) => {
-                                this.status_note = if this.settings.language.is_zh() {
-                                    format!("附件扫描失败：{e}")
-                                } else {
-                                    format!("Attachment scan error: {e}")
-                                };
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .child(tr(lang, "Scan", "扫描"));
+                    .text_color(if is_scanning { p.accent } else { p.text_secondary })
+                    .when(!is_scanning, |d| {
+                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_attachment_scan_async(att_id_scan.clone(), cx);
+                        }))
+                    })
+                    .child(if is_scanning {
+                        tr(lang, "Scanning…", "扫描中…")
+                    } else {
+                        tr(lang, "Scan", "扫描")
+                    });
 
                 let is_pdf = att.filename.to_ascii_lowercase().ends_with(".pdf")
                     || att.mime_type.eq_ignore_ascii_case("application/pdf");
@@ -1937,36 +1881,7 @@ impl TmailShell {
                                 .on_click(
                                 move |_, _, cx| {
                                     let _ = sw_scan.update(cx, |this, cx| {
-                                        match this.vault.scan_attachment_now(&aid_scan) {
-                                            Ok(rep) => {
-                                                this.active_attachments = load_attachment_metas(
-                                                    &this.vault,
-                                                    &this.selected_msg_id,
-                                                );
-                                                this.quarantine_entries = this
-                                                    .vault
-                                                    .list_quarantined_attachments()
-                                                    .unwrap_or_default();
-                                                this.reload_messages_from_vault(cx);
-                                                this.status_note = if this.settings.language.is_zh() {
-                                                    format!(
-                                                        "附件扫描完成（{}）：{}",
-                                                        scan_state_label(this.settings.language, rep.state),
-                                                        rep.detail
-                                                    )
-                                                } else {
-                                                    format!("Scan {:?}: {}", rep.state, rep.detail)
-                                                };
-                                            }
-                                            Err(e) => {
-                                                this.status_note = if this.settings.language.is_zh() {
-                                                    format!("附件扫描失败：{e}")
-                                                } else {
-                                                    format!("Attachment scan error: {e}")
-                                                };
-                                            }
-                                        }
-                                        cx.notify();
+                                        this.start_attachment_scan_async(aid_scan.clone(), cx);
                                     });
                                 },
                             ));
@@ -1985,33 +1900,13 @@ impl TmailShell {
                                     .on_click(
                                         move |_, _, cx| {
                                             let _ = sw_pdf.update(cx, |this, cx| {
-                                                if let Ok((fname, bytes)) = this
-                                                    .vault
-                                                    .load_pdf_bytes_for_preview(&mid_p, &pid_p)
-                                                {
-                                                    let dark = this.settings.dark_html_adapt;
-                                                    let vw = this.last_reader_viewport_w;
-                                                    if let Ok(pdf_res) = this
-                                                        .supervisor
-                                                        .lock()
-                                                        .expect("supervisor lock")
-                                                        .preview_pdf_attachment(
-                                                            &crate::worker_client::PdfPreviewJobInput {
-                                                                account_id: &aid_p,
-                                                                attachment_id: &attid_p,
-                                                                filename: &fname,
-                                                                raw_pdf: &bytes,
-                                                                viewport_width_px: vw,
-                                                                scale_factor_milli: 1000,
-                                                                dark_mode_adapt: dark,
-                                                            },
-                                                        )
-                                                    {
-                                                        this.active_pdf_preview =
-                                                            Some((mid_p.clone(), pdf_res));
-                                                        cx.notify();
-                                                    }
-                                                }
+                                                this.start_pdf_preview_async(
+                                                    mid_p.clone(),
+                                                    aid_p.clone(),
+                                                    attid_p.clone(),
+                                                    pid_p.clone(),
+                                                    cx,
+                                                );
                                             });
                                         },
                                     ),
@@ -2117,53 +2012,24 @@ impl TmailShell {
                                     .border_color(p.accent)
                                     .text_size(p.sp(11.0))
                                     .text_color(p.accent)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        match this.vault.load_pdf_bytes_for_preview(
-                                            &msg_id_pdf,
-                                            &part_id_pdf,
-                                        ) {
-                                            Ok((fname, bytes)) => {
-                                                let dark = this.settings.dark_html_adapt;
-                                                let vw = this.last_reader_viewport_w;
-                                                let res = this
-                                                    .supervisor
-                                                    .lock()
-                                                    .expect("supervisor lock")
-                                                    .preview_pdf_attachment(
-                                                        &crate::worker_client::PdfPreviewJobInput {
-                                                            account_id: &acct_id_pdf,
-                                                            attachment_id: &att_id_pdf,
-                                                            filename: &fname,
-                                                            raw_pdf: &bytes,
-                                                            viewport_width_px: vw,
-                                                            scale_factor_milli: 1000,
-                                                            dark_mode_adapt: dark,
-                                                        },
-                                                    );
-                                                match res {
-                                                    Ok(pdf_res) => {
-                                                        this.status_note = format!(
-                                                            "Sandboxed PDF preview: {} page(s), {} stripped threats",
-                                                            pdf_res.result.page_count,
-                                                            pdf_res.result.stripped_threats.len()
-                                                        );
-                                                        this.active_pdf_preview =
-                                                            Some((msg_id_pdf.clone(), pdf_res));
-                                                    }
-                                                    Err(e) => {
-                                                        this.status_note =
-                                                            format!("Sandboxed PDF preview error: {e}");
-                                                    }
-                                                }
-                                            }
-                                            Err(e) => {
-                                                this.status_note = e;
-                                            }
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(tr(lang, "Sandbox Preview", "沙箱预览")),
+                                    .when(!is_previewing_pdf, |b| {
+                                        b.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.start_pdf_preview_async(
+                                                    msg_id_pdf.clone(),
+                                                    acct_id_pdf.clone(),
+                                                    att_id_pdf.clone(),
+                                                    part_id_pdf.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    })
+                                    .child(if is_previewing_pdf {
+                                        tr(lang, "Previewing…", "预览中…")
+                                    } else {
+                                        tr(lang, "Sandbox Preview", "沙箱预览")
+                                    }),
                             )
                         }),
                 );

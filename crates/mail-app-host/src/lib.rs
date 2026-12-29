@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup_manager;
 pub mod fixtures;
 pub mod storage_bridge;
 pub mod worker_client;

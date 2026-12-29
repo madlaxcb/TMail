@@ -35,14 +35,17 @@ impl NetProvider for InMemoryMailNetProvider {
         let lower = url_str.to_ascii_lowercase();
         if lower.starts_with("data:image/") {
             if let Some(bytes) = decode_data_uri_image(url_str) {
-                if bytes.len() <= MAX_INMEMORY_IMAGE_BYTES {
-                    handler.bytes(url_str.to_owned(), Bytes::from(bytes));
+                let mut single_budget = crate::inline_image_cdr::InlineImageBudget::default();
+                if let Ok(clean_png) =
+                    crate::inline_image_cdr::sanitize_inline_image_cdr(&bytes, &mut single_budget)
+                {
+                    handler.bytes(url_str.to_owned(), Bytes::from(clean_png));
                     return;
                 }
             }
             handler.error(
                 url_str.to_owned(),
-                "invalid or oversized in-memory data: image".to_owned(),
+                "invalid, disallowed, or oversized in-memory data: image".to_owned(),
             );
             return;
         }
@@ -385,17 +388,29 @@ pub fn extract_stage1(request_id: u64, raw_eml: &[u8]) -> Stage1Extracted {
 
     let mut inline_cid_images = HashMap::new();
     for part in &msg.parts {
+        if inline_cid_images.len() >= crate::inline_image_cdr::MAX_INLINE_IMAGES_PER_EMAIL {
+            break;
+        }
         let Some(cid) = part.content_id() else {
             continue;
         };
-        let is_image = part
-            .content_type()
-            .is_some_and(|ct| ct.c_type.eq_ignore_ascii_case("image"));
-        if !is_image {
+        let is_non_svg_image = part.content_type().is_some_and(|ct| {
+            ct.c_type.eq_ignore_ascii_case("image")
+                && !ct
+                    .c_subtype
+                    .as_deref()
+                    .is_some_and(|st| st.to_ascii_lowercase().contains("svg"))
+        });
+        if !is_non_svg_image {
             continue;
         }
         let raw_bytes = part.contents();
-        if !raw_bytes.is_empty() && raw_bytes.len() <= MAX_INMEMORY_IMAGE_BYTES {
+        // Enforce strict passive bitmap magic-byte whitelist immediately at Stage 1
+        // (never trust claimed `Content-Type: image/png` on disguised executables/SVG/HTML).
+        if !raw_bytes.is_empty()
+            && raw_bytes.len() <= crate::inline_image_cdr::MAX_INLINE_IMAGE_BYTES
+            && crate::inline_image_cdr::detect_passive_bitmap_magic(raw_bytes).is_some()
+        {
             inline_cid_images.insert(normalize_cid(cid), raw_bytes.to_vec());
         }
     }
@@ -434,41 +449,320 @@ fn strip_html_fallback(html: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn extract_bare_http_urls(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
-        let candidate = &rest[pos..];
-        let mut end = candidate.len();
-        for (idx, ch) in candidate.char_indices() {
-            if ch.is_whitespace()
-                || ch.is_control()
-                || matches!(
-                    ch,
-                    '<' | '>' | '"' | '\'' | '`' | '，' | '。' | '；' | '：' | '）' | '】' | '》' | '」' | '』'
-                )
-            {
-                end = idx;
-                break;
-            }
-        }
-        let mut url = &candidate[..end];
-        while let Some(last) = url.chars().last() {
-            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
-                url = &url[..url.len() - last.len_utf8()];
-            } else {
-                break;
-            }
-        }
-        if url.len() > "http://a.b".len() {
-            out.push(url.to_owned());
-        }
-        let advance = end.max(1);
-        if advance >= candidate.len() {
+fn html_url_end_index(candidate: &str) -> usize {
+    let bytes = candidate.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &candidate[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '<' | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '《'
+                    | '》'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '、'
+            )
+        {
             break;
         }
-        rest = &candidate[advance..];
+        if ch == '&' {
+            let lower_head: String = rest.chars().take(8).collect::<String>().to_ascii_lowercase();
+            if lower_head.starts_with("&amp;") {
+                i += 5;
+                continue;
+            }
+            if lower_head.starts_with("&lt;")
+                || lower_head.starts_with("&gt;")
+                || lower_head.starts_with("&quot;")
+                || lower_head.starts_with("&apos;")
+                || lower_head.starts_with("&#39;")
+                || lower_head.starts_with("&nbsp;")
+            {
+                break;
+            }
+        }
+        i += ch.len_utf8();
     }
+    let mut url = &candidate[..i];
+    loop {
+        if let Some(stripped) = url.strip_suffix("&amp;") {
+            url = stripped;
+            continue;
+        }
+        if let Some(last) = url.chars().last() {
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+                url = &url[..url.len() - last.len_utf8()];
+                continue;
+            }
+        }
+        break;
+    }
+    url.len()
+}
+
+/// Auto-linkifies bare `https://`, `http://`, and `mailto:` URLs inside an already
+/// HTML-escaped text node (never called inside `<a>` or `<style>`).
+fn linkify_html_text_segment(text: &str, out: &mut String) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_https = rest.find("https://");
+        let next_http = rest.find("http://");
+        let next_mailto = rest.find("mailto:");
+        let next_pos = [next_https, next_http, next_mailto].into_iter().flatten().min();
+        let Some(pos) = next_pos else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let candidate = &rest[pos..];
+        let url_len = html_url_end_index(candidate);
+        let url = &candidate[..url_len];
+        let is_valid = if let Some(addr) = url.strip_prefix("mailto:") {
+            addr.contains('@') && addr.contains('.') && addr.len() >= 5
+        } else {
+            url.len() > "http://a.b".len()
+        };
+        if is_valid {
+            out.push_str("<a href=\"");
+            out.push_str(url);
+            out.push_str("\">");
+            out.push_str(url);
+            out.push_str("</a>");
+            rest = &candidate[url_len..];
+        } else {
+            let step = url_len.max(1);
+            out.push_str(&candidate[..step]);
+            rest = &candidate[step..];
+        }
+    }
+}
+
+fn is_void_html_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_block_break_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "hr"
+            | "div"
+            | "p"
+            | "li"
+            | "ul"
+            | "ol"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "caption"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "blockquote"
+            | "pre"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "figure"
+            | "figcaption"
+            | "center"
+            | "body"
+            | "head"
+            | "html"
+            | "style"
+    )
+}
+
+fn is_structural_no_span_parent(name: &str) -> bool {
+    matches!(
+        name,
+        "html" | "head" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "colgroup" | "ul" | "ol" | "dl"
+    )
+}
+
+/// Post-sanitization HTML normalizer run strictly AFTER `ammonia`:
+/// 1) Wraps bare `http://`/`https://`/`mailto:` URLs in text nodes (strictly outside `<a>` and
+///    `<style>`) into real `<a href>` elements so Blitz renders them as links with pixel-accurate
+///    `inline_fragment_rects` hover/click hitboxes.
+/// 2) Wraps `<br>`-delimited and `<pre>` newline-delimited logical lines in lightweight inline
+///    `<span class="tmail-seg">` segments so long single-`<div>` / `<pre>` emails (e.g. >2 KiB
+///    Gmail/Apps-Script newsletters) get crisp per-line text selection hitboxes without altering layout.
+fn enhance_sanitized_html_for_interaction(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + html.len() / 8);
+    let mut open_tags: Vec<String> = Vec::new();
+    let mut seg_open_depth: Option<usize> = None;
+
+    let close_seg = |out: &mut String, seg_open_depth: &mut Option<usize>| {
+        if seg_open_depth.take().is_some() {
+            out.push_str("</span>");
+        }
+    };
+
+    let bytes = html.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            // Find matching '>' for this tag/comment.
+            let end_rel = if html[pos..].starts_with("<!--") {
+                html[pos + 4..]
+                    .find("-->")
+                    .map(|r| 4 + r + 2)
+                    .unwrap_or(bytes.len() - pos - 1)
+            } else {
+                html[pos..]
+                    .find('>')
+                    .unwrap_or(bytes.len() - pos - 1)
+            };
+            let tag = &html[pos..=pos + end_rel];
+            pos += end_rel + 1;
+
+            if tag.starts_with("<!--") || tag.starts_with("<!") || tag.starts_with("<?") {
+                out.push_str(tag);
+                continue;
+            }
+
+            let inner = tag.trim_start_matches('<').trim_end_matches('>').trim();
+            let is_closing = inner.starts_with('/');
+            let is_self_closing = inner.ends_with('/');
+            let name_src = inner.trim_start_matches('/').trim_end_matches('/').trim();
+            let tag_name = name_src
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if is_closing {
+                if let Some(d) = seg_open_depth {
+                    if d >= open_tags.len() {
+                        close_seg(&mut out, &mut seg_open_depth);
+                    }
+                }
+                if let Some(match_idx) = open_tags.iter().rposition(|t| t == &tag_name) {
+                    if let Some(d) = seg_open_depth {
+                        if d > match_idx {
+                            close_seg(&mut out, &mut seg_open_depth);
+                        }
+                    }
+                    open_tags.truncate(match_idx);
+                }
+                out.push_str(tag);
+            } else {
+                if is_block_break_tag(&tag_name) {
+                    close_seg(&mut out, &mut seg_open_depth);
+                }
+                out.push_str(tag);
+                if !is_self_closing && !is_void_html_tag(&tag_name) && !tag_name.is_empty() {
+                    open_tags.push(tag_name);
+                }
+            }
+            continue;
+        }
+
+        // Plain text segment until next '<'.
+        let next_lt = html[pos..].find('<').map(|r| pos + r).unwrap_or(bytes.len());
+        let text = &html[pos..next_lt];
+        pos = next_lt;
+
+        let in_non_body_meta = open_tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "head" | "style" | "script" | "title"));
+        if in_non_body_meta {
+            out.push_str(text);
+            continue;
+        }
+        let parent_disallows_span = open_tags
+            .last()
+            .is_some_and(|t| is_structural_no_span_parent(t));
+        if parent_disallows_span {
+            out.push_str(text);
+            continue;
+        }
+
+        let in_anchor = open_tags.iter().any(|t| t == "a");
+        let in_pre = open_tags.iter().any(|t| t == "pre");
+
+        if in_anchor {
+            out.push_str(text);
+            continue;
+        }
+
+        if in_pre {
+            for chunk in text.split_inclusive('\n') {
+                let (line, had_nl) = match chunk.strip_suffix('\n') {
+                    Some(l) => (l, true),
+                    None => (chunk, false),
+                };
+                if !line.trim().is_empty() {
+                    if seg_open_depth.is_none() {
+                        out.push_str("<span class=\"tmail-seg\">");
+                        seg_open_depth = Some(open_tags.len());
+                    }
+                    linkify_html_text_segment(line, &mut out);
+                } else {
+                    out.push_str(line);
+                }
+                if had_nl {
+                    close_seg(&mut out, &mut seg_open_depth);
+                    out.push('\n');
+                }
+            }
+        } else if !text.trim().is_empty() {
+            if seg_open_depth.is_none() {
+                out.push_str("<span class=\"tmail-seg\">");
+                seg_open_depth = Some(open_tags.len());
+            }
+            linkify_html_text_segment(text, &mut out);
+        } else {
+            out.push_str(text);
+        }
+    }
+
+    close_seg(&mut out, &mut seg_open_depth);
     out
 }
 
@@ -624,14 +918,27 @@ pub fn render_stage2_tiles_with_assets(
         resolved_remote_images,
         dark_mode_adapt,
     );
-    let mut merged_cids = inline_cid_images.clone();
+    // Run full Content Disarm & Reconstruction (magic-byte whitelist + pixel quotas +
+    // clean PNG re-encode) on every untrusted inline MIME `cid:` image inside the sandboxed
+    // worker before Blitz decodes or paints anything.
+    let mut merged_cids = HashMap::new();
+    let mut inline_budget = crate::inline_image_cdr::InlineImageBudget::default();
+    for (cid_key, raw_bytes) in inline_cid_images {
+        if let Ok(clean_png) =
+            crate::inline_image_cdr::sanitize_inline_image_cdr(raw_bytes, &mut inline_budget)
+        {
+            merged_cids.insert(normalize_cid(cid_key), clean_png);
+        }
+    }
+    // Host-resolved remote images already underwent CDR in `privacy_proxy`.
     merged_cids.extend(sanitized.resolved_cid_images);
     let scale = (scale_factor_milli.max(500) as f64) / 1000.0;
     let width_px = viewport_width_px.clamp(240, 4096);
     let tile_h_max = crate::PreScanLimits::TILE_HEIGHT_PX;
 
+    let enhanced_html = enhance_sanitized_html_for_interaction(&sanitized.html);
     let mut doc = HtmlDocument::from_html(
-        &sanitized.html,
+        &enhanced_html,
         DocumentConfig {
             viewport: Some(Viewport::new(
                 width_px,
@@ -709,52 +1016,61 @@ pub fn render_stage2_tiles_with_assets(
     let mut text_boxes = Vec::new();
     let doc_w_css = (width_px as f32) / (scale as f32);
     let doc_h_css = css_height.max(1.0);
-    let mut existing_link_hrefs: std::collections::HashSet<String> =
-        links.iter().map(|l| l.href.clone()).collect();
-    if let Ok(text_ids) =
-        doc.query_selector_all("p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, pre, a, div")
-    {
-        for node_id in text_ids.into_iter().take(2500) {
+    if let Ok(text_ids) = doc.query_selector_all(
+        "span.tmail-seg, p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, pre, a, div",
+    ) {
+        for node_id in text_ids.into_iter().take(4000) {
             let Some(node) = doc.get_node(node_id) else {
                 continue;
             };
-            // For `<div>` containers (common in Gmail/Outlook HTML), skip outer wrappers
-            // that contain nested block elements so only leaf text lines become hitboxes.
-            if node
-                .element_data()
-                .is_some_and(|el| &*el.name.local == "div")
-            {
-                let has_block_child = node.children.iter().any(|&cid| {
-                    doc.get_node(cid)
-                        .and_then(|c| c.element_data())
-                        .is_some_and(|el| {
-                            matches!(
-                                &*el.name.local,
-                                "div"
-                                    | "p"
-                                    | "table"
-                                    | "tbody"
-                                    | "thead"
-                                    | "tr"
-                                    | "ul"
-                                    | "ol"
-                                    | "li"
-                                    | "blockquote"
-                                    | "pre"
-                                    | "section"
-                                    | "article"
-                                    | "header"
-                                    | "footer"
-                                    | "h1"
-                                    | "h2"
-                                    | "h3"
-                                    | "h4"
-                                    | "h5"
-                                    | "h6"
-                            )
+            let is_tmail_seg = node.element_data().is_some_and(|el| {
+                &*el.name.local == "span"
+                    && node
+                        .attr(blitz_dom::local_name!("class"))
+                        .is_some_and(|c| c.split_whitespace().any(|tok| tok == "tmail-seg"))
+            });
+            // Skip container elements that already have `span.tmail-seg` or nested block
+            // children so only crisp per-line/leaf text boxes become selectable overlays.
+            if !is_tmail_seg {
+                let has_seg_or_block_child = node.children.iter().any(|&cid| {
+                    doc.get_node(cid).is_some_and(|child| {
+                        child.element_data().is_some_and(|el| {
+                            let tag = &*el.name.local;
+                            let child_is_seg = tag == "span"
+                                && child
+                                    .attr(blitz_dom::local_name!("class"))
+                                    .is_some_and(|c| {
+                                        c.split_whitespace().any(|tok| tok == "tmail-seg")
+                                    });
+                            child_is_seg
+                                || matches!(
+                                    tag,
+                                    "div"
+                                        | "p"
+                                        | "table"
+                                        | "tbody"
+                                        | "thead"
+                                        | "tr"
+                                        | "ul"
+                                        | "ol"
+                                        | "li"
+                                        | "blockquote"
+                                        | "pre"
+                                        | "section"
+                                        | "article"
+                                        | "header"
+                                        | "footer"
+                                        | "h1"
+                                        | "h2"
+                                        | "h3"
+                                        | "h4"
+                                        | "h5"
+                                        | "h6"
+                                )
                         })
+                    })
                 });
-                if has_block_child {
+                if has_seg_or_block_child {
                     continue;
                 }
             }
@@ -763,7 +1079,7 @@ pub fn render_stage2_tiles_with_assets(
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            if text.is_empty() || text.len() > 2048 {
+            if text.is_empty() || text.len() > 16_384 {
                 continue;
             }
             let Some(rect) = doc.get_client_bounding_rect(node_id) else {
@@ -778,32 +1094,6 @@ pub fn render_stage2_tiles_with_assets(
                 width: ((rect.width as f32) / doc_w_css).clamp(0.0, 1.0),
                 height: ((rect.height as f32) / doc_h_css).clamp(0.0, 1.0),
             };
-            // Also detect bare `http://` / `https://` URLs pasted into non-anchor text blocks
-            // without `<a href>` (never scan inside `<a>` or blocks containing `<a>`, so spoofed
-            // anchor display text like `<a href="evil">https://bank.com</a>` cannot spawn a decoy link).
-            let is_or_has_anchor = node
-                .element_data()
-                .is_some_and(|el| &*el.name.local == "a")
-                || node.children.iter().any(|&cid| {
-                    doc.get_node(cid)
-                        .and_then(|c| c.element_data())
-                        .is_some_and(|el| &*el.name.local == "a")
-                });
-            if !is_or_has_anchor {
-                for url in extract_bare_http_urls(&text) {
-                    if existing_link_hrefs.insert(url.clone()) {
-                        let (text_host_mismatch, is_homograph_punycode) =
-                            host_mismatch_or_homograph(&url, &url);
-                        links.push(LinkHitTarget {
-                            bounds,
-                            href: url.clone(),
-                            display_text: url,
-                            text_host_mismatch,
-                            is_homograph_punycode,
-                        });
-                    }
-                }
-            }
             text_boxes.push(TextSpanBox { bounds, text });
         }
     }
@@ -944,7 +1234,153 @@ mod tests {
                 .result
                 .links
                 .iter()
-                .any(|l| l.href == "https://example.org/docs/guide")
+                .any(|l| l.href == "https://example.org/docs/guide"
+                    && l.bounds.width > 0.0
+                    && l.bounds.height > 0.0)
         );
+    }
+
+    #[test]
+    fn long_single_div_br_digest_exceeding_2kb_produces_per_line_text_boxes_and_query_links() {
+        // Reproduces >5 KiB single-container newsletter inside ONE `<div dir="ltr">` with `<br>`
+        // and bare URLs containing `&amp;` query parameters.
+        let mut body = String::from("<div dir=\"ltr\">示例简报标题（2026-01-01）<br><br>");
+        for idx in 1..=12 {
+            body.push_str(&format!(
+                "{idx}. 示例条目 {idx}：这是一段包含中文与数字的较长测试摘要，用于确保单个 div 远超 2048 字节上限。<br>\
+                 - 来源：https://redirect.example/url?q=https://example.org/news/{idx}&amp;source=mail&amp;ust=1700000000000000&amp;sa=E<br><br>"
+            ));
+        }
+        body.push_str("</div>");
+        assert!(body.len() > 3000);
+
+        let rendered = render_stage2_tiles(
+            10,
+            SandboxStatus::Enforced,
+            &body,
+            780,
+            1000,
+            PixelFormat::Bgra8,
+            false,
+        );
+        assert!(
+            rendered.result.text_boxes.len() >= 20,
+            "expected per-line text_boxes, got {}",
+            rendered.result.text_boxes.len()
+        );
+        assert!(
+            rendered
+                .result
+                .text_boxes
+                .iter()
+                .any(|tb| tb.text.contains("示例简报标题")),
+            "missing header line in text_boxes"
+        );
+        assert_eq!(
+            rendered.result.links.len(),
+            12,
+            "expected all 12 bare URLs linkified with decoded &amp; query params"
+        );
+        for (idx, link) in rendered.result.links.iter().enumerate() {
+            assert_eq!(
+                link.href,
+                format!(
+                    "https://redirect.example/url?q=https://example.org/news/{}&source=mail&ust=1700000000000000&sa=E",
+                    idx + 1
+                )
+            );
+            assert!(
+                link.bounds.width > 0.0 && link.bounds.height > 0.0,
+                "link {} must have non-zero Blitz inline rect: {:?}",
+                idx + 1,
+                link.bounds
+            );
+        }
+    }
+
+    #[test]
+    fn long_pre_block_splits_lines_and_preserves_anchor_anti_phishing() {
+        let html = concat!(
+            "<pre>",
+            "第一行摘要说明\n",
+            "- 来源：https://example.org/a?x=1&amp;y=2\n",
+            "第三行结束\n",
+            "</pre>",
+            "<p>Check <a href=\"https://evil.example/login\">https://bank.example/login</a></p>"
+        );
+        let rendered = render_stage2_tiles(
+            11,
+            SandboxStatus::Enforced,
+            html,
+            720,
+            1000,
+            PixelFormat::Bgra8,
+            false,
+        );
+        assert!(rendered.result.text_boxes.iter().any(|tb| tb.text.contains("第一行摘要说明")));
+        assert!(rendered.result.text_boxes.iter().any(|tb| tb.text.contains("第三行结束")));
+        assert!(rendered.result.links.iter().any(|l| l.href == "https://example.org/a?x=1&y=2"));
+        // Spoofed anchor must remain a single link with text_host_mismatch = true (no decoy link).
+        let evil_links: Vec<_> = rendered
+            .result
+            .links
+            .iter()
+            .filter(|l| l.href.contains("evil.example") || l.href.contains("bank.example"))
+            .collect();
+        assert_eq!(evil_links.len(), 1);
+        assert_eq!(evil_links[0].href, "https://evil.example/login");
+        assert!(evil_links[0].text_host_mismatch);
+    }
+
+    #[test]
+    fn stage1_drops_disguised_svg_and_pe_claiming_image_png_cid() {
+        let eml = concat!(
+            "From: attacker@example.invalid\r\n",
+            "To: victim@example.invalid\r\n",
+            "Subject: Disguised inline CID test\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; boundary=\"REL\"\r\n\r\n",
+            "--REL\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<img src=\"cid:fake_exe\"><img src=\"cid:fake_svg\"><img src=\"cid:real_png\">\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-ID: <fake_exe>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "TVqQAAMAAAAEAAAA\r\n", // MZ... PE header claiming image/png
+            "--REL\r\n",
+            "Content-Type: image/svg+xml\r\n",
+            "Content-ID: <fake_svg>\r\n\r\n",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-ID: <real_png>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\r\n",
+            "--REL--\r\n",
+        );
+        let stage1 = extract_stage1(12, eml.as_bytes());
+        assert!(!stage1.inline_cid_images.contains_key("fake_exe"));
+        assert!(!stage1.inline_cid_images.contains_key("fake_svg"));
+        assert!(stage1.inline_cid_images.contains_key("real_png"));
+
+        // Even if a caller injects raw disguised bytes directly into Stage 2, CDR rejects them
+        // and still renders the valid real_png cleanly.
+        let mut raw_cids = stage1.inline_cid_images.clone();
+        raw_cids.insert("injected_pe".to_owned(), b"MZ\x90\x00disguised".to_vec());
+        let rendered = render_stage2_tiles_with_assets(
+            12,
+            SandboxStatus::Enforced,
+            stage1.html_body.as_deref().unwrap(),
+            600,
+            1000,
+            PixelFormat::Bgra8,
+            false,
+            &HashMap::new(),
+            false,
+            &raw_cids,
+        );
+        assert_eq!(rendered.result.stage, RenderStage::SanitizedHtmlTiles);
+        assert!(!rendered.pixel_buffer.is_empty());
     }
 }

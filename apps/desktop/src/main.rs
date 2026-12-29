@@ -49,6 +49,29 @@ fn main() {
     let smoke_exit_ms = parse_smoke_exit_ms(&args);
     let requested_size = parse_window_size(&args);
 
+    // Apply any queued pre-vault atomic factory reset or backup restore before SQLCipher opens.
+    let pre_vault_note = mail_platform::bootstrap::apply_pending_bootstrap_ops(
+        &mail_platform::keyring::PlatformKeyring,
+        mail_storage::crypto::KEYRING_SERVICE,
+        mail_storage::crypto::KEYRING_ACCOUNT,
+    );
+    let boot_cfg = mail_platform::bootstrap::load_bootstrap_config();
+    let _ = mail_core::app_log::init_or_reconfigure_logger(
+        mail_platform::bootstrap::to_app_log_config(&boot_cfg),
+    );
+    mail_core::app_log::install_panic_hook();
+    match pre_vault_note {
+        Ok(Some(note)) => mail_core::app_log::log_info("bootstrap", &note),
+        Ok(None) => {}
+        Err(err) => {
+            mail_core::app_log::log_error("bootstrap", &err);
+            mail_platform::show_native_gpu_diagnostic(
+                "Tmail Startup Maintenance Error",
+                &format!("Queued restore/reset operation encountered an error: {err}"),
+            );
+        }
+    }
+
     let startup_state = match storage_bridge::LocalMailVault::probe_startup_state() {
         Ok(s) => s,
         Err(err) => {

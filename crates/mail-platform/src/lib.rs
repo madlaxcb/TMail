@@ -1,6 +1,7 @@
 //! Platform-level sandbox enforcement, shared memory, idle heap trimming,
 //! and native GPU diagnostics for Windows and Linux.
 
+pub mod bootstrap;
 pub mod keyring;
 
 #[cfg(target_os = "linux")]

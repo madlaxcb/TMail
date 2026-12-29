@@ -2256,6 +2256,21 @@ impl MailDatabase {
             .map_err(|e| format!("PRAGMA shrink_memory failed: {e}"))
     }
 
+    /// Flushes all WAL frames into the main encrypted SQLCipher database and truncates
+    /// the `-wal` file so a direct file copy produces a transactionally consistent snapshot.
+    pub fn checkpoint_wal_truncate(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("PRAGMA wal_checkpoint(TRUNCATE) failed: {e}"))
+    }
+
+    /// Runs `PRAGMA optimize;` during explicit cache maintenance.
+    pub fn optimize_stats(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA optimize;")
+            .map_err(|e| format!("PRAGMA optimize failed: {e}"))
+    }
+
     pub fn add_remote_whitelist_rule(&self, rule: &RemoteWhitelistRule) -> Result<(), String> {
         if rule.sender_key.trim().is_empty() || rule.resource_origin.trim().is_empty() {
             return Err("composite whitelist requires both sender_key and resource_origin".to_owned());
@@ -3913,6 +3928,7 @@ fn egress_cat_str(c: EgressCategory) -> &'static str {
         EgressCategory::RemoteImageProxy => "RemoteImageProxy",
         EgressCategory::ManualDkimDns => "ManualDkimDns",
         EgressCategory::ManualUpdateCheck => "ManualUpdateCheck",
+        EgressCategory::CloudBackup => "CloudBackup",
     }
 }
 
@@ -3922,6 +3938,7 @@ fn parse_egress_cat(s: &str) -> EgressCategory {
         "RemoteImageProxy" => EgressCategory::RemoteImageProxy,
         "ManualDkimDns" => EgressCategory::ManualDkimDns,
         "ManualUpdateCheck" => EgressCategory::ManualUpdateCheck,
+        "CloudBackup" => EgressCategory::CloudBackup,
         _ => EgressCategory::MailTransport,
     }
 }

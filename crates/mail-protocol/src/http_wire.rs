@@ -249,7 +249,7 @@ fn parse_headers_and_framing(
 
 /// Reads and strictly frames a complete HTTP/1.1 response from `reader`
 /// honoring independent header limit, body limit, and overall wall-clock deadline.
-pub fn read_http_response<R: Read>(
+pub fn read_http_response<R: Read + ?Sized>(
     reader: &mut R,
     limits: &HttpReadLimits,
 ) -> Result<ParsedHttpResponse, String> {

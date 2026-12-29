@@ -530,6 +530,134 @@ pub struct DnsConfig {
     pub bootstrap_ips: Vec<String>,
 }
 
+/// Backup destination backend kind (`v2.9.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BackupTargetKind {
+    #[default]
+    Local,
+    S3,
+    WebDav,
+}
+
+/// Optional automatic backup schedule (`ManualOnly` by default — zero unprompted egress).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BackupScheduleKind {
+    #[default]
+    ManualOnly,
+    Daily,
+    EveryThreeDays,
+    Weekly,
+}
+
+impl BackupScheduleKind {
+    pub fn interval_ms(self) -> Option<i64> {
+        match self {
+            BackupScheduleKind::ManualOnly => None,
+            BackupScheduleKind::Daily => Some(86_400_000),
+            BackupScheduleKind::EveryThreeDays => Some(3 * 86_400_000),
+            BackupScheduleKind::Weekly => Some(7 * 86_400_000),
+        }
+    }
+}
+
+fn default_backup_retention() -> u16 {
+    7
+}
+
+fn default_s3_region() -> String {
+    "auto".to_owned()
+}
+
+fn default_s3_prefix() -> String {
+    "tmail-backup".to_owned()
+}
+
+/// Persisted non-secret backup configuration (passphrase / S3 secret / WebDAV password
+/// are stored separately inside AEAD-encrypted `app_secrets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub target_kind: BackupTargetKind,
+    #[serde(default)]
+    pub schedule: BackupScheduleKind,
+    #[serde(default = "default_backup_retention")]
+    pub retention_count: u16,
+    #[serde(default)]
+    pub include_quarantine: bool,
+    #[serde(default)]
+    pub has_passphrase: bool,
+    // Local directory target
+    #[serde(default)]
+    pub local_dir: String,
+    // S3-compatible object storage
+    #[serde(default)]
+    pub s3_endpoint: String,
+    #[serde(default = "default_s3_region")]
+    pub s3_region: String,
+    #[serde(default)]
+    pub s3_bucket: String,
+    #[serde(default = "default_s3_prefix")]
+    pub s3_prefix: String,
+    #[serde(default)]
+    pub s3_access_key_id: String,
+    #[serde(default)]
+    pub s3_has_secret_key: bool,
+    #[serde(default = "default_true")]
+    pub s3_force_path_style: bool,
+    #[serde(default)]
+    pub s3_allow_lan_http: bool,
+    // WebDAV
+    #[serde(default)]
+    pub webdav_base_url: String,
+    #[serde(default)]
+    pub webdav_username: String,
+    #[serde(default)]
+    pub webdav_has_password: bool,
+    #[serde(default)]
+    pub webdav_bearer_auth: bool,
+    #[serde(default)]
+    pub webdav_allow_lan_http: bool,
+    // Telemetry (pure local metadata)
+    #[serde(default)]
+    pub last_backup_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_backup_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub last_backup_status: Option<String>,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_kind: BackupTargetKind::Local,
+            schedule: BackupScheduleKind::ManualOnly,
+            retention_count: default_backup_retention(),
+            include_quarantine: false,
+            has_passphrase: false,
+            local_dir: String::new(),
+            s3_endpoint: String::new(),
+            s3_region: default_s3_region(),
+            s3_bucket: String::new(),
+            s3_prefix: default_s3_prefix(),
+            s3_access_key_id: String::new(),
+            s3_has_secret_key: false,
+            s3_force_path_style: true,
+            s3_allow_lan_http: false,
+            webdav_base_url: String::new(),
+            webdav_username: String::new(),
+            webdav_has_password: false,
+            webdav_bearer_auth: false,
+            webdav_allow_lan_http: false,
+            last_backup_at_ms: None,
+            last_backup_snapshot_id: None,
+            last_backup_status: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettingsRecord {
     pub dark_mode: bool,
@@ -601,6 +729,8 @@ pub struct AppSettingsRecord {
     #[serde(default)]
     pub dns: DnsConfig,
     #[serde(default)]
+    pub backup: BackupConfig,
+    #[serde(default)]
     pub message_density: crate::presentation::MessageDensity,
 }
 
@@ -646,6 +776,7 @@ impl Default for AppSettingsRecord {
             custom_av_cli_path: None,
             proxy: ProxyConfig::default(),
             dns: DnsConfig::default(),
+            backup: BackupConfig::default(),
             message_density: crate::presentation::MessageDensity::Comfortable,
         }
     }

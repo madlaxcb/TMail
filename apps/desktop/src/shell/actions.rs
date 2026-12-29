@@ -1,6 +1,7 @@
 use super::{
     ActiveTab, DraggedMessages, FocusRegion, MAX_LOCAL_ATTACHMENT_BYTES,
-    MAX_RAW_EML_PREVIEW_BYTES, PendingSaveConfirmation, SmallViewportMode, TmailShell,
+    AttachmentOpenCheckModalState, MAX_RAW_EML_PREVIEW_BYTES, PendingAttachmentActionKind,
+    PendingSaveConfirmation, SmallViewportMode, TmailShell,
     can_drop_messages_to_folder, collect_known_contact_domains_for,
     compute_shift_selection_range, extract_selected_text_boxes_text, format_raw_eml_preview,
     infer_local_attachment_mime, load_attachment_metas, push_capped_message_tab,
@@ -2492,22 +2493,344 @@ impl TmailShell {
         .detach();
     }
 
+    pub(crate) fn start_attachment_scan_async(
+        &mut self,
+        attachment_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.settings.language;
+        if !self.scanning_attachments.insert(attachment_id.clone()) {
+            self.status_note = mail_core::presentation::tr(
+                lang,
+                "Attachment scan is already running in the background…",
+                "该附件正在后台扫描中，请稍候…",
+            )
+            .to_owned();
+            cx.notify();
+            return;
+        }
+        if let Some(modal) = self.open_check_modal.as_mut() {
+            if modal.attachment_id == attachment_id {
+                modal.is_scanning = true;
+                modal.can_scan = false;
+            }
+        }
+        self.status_note = mail_core::presentation::tr(
+            lang,
+            "Scanning attachment in background (UI stays responsive)…",
+            "正在后台扫描附件（界面不会卡顿）…",
+        )
+        .to_owned();
+        cx.notify();
+
+        let vault = self.vault.clone();
+        let att_id_bg = attachment_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { vault.scan_attachment_now(&att_id_bg) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.scanning_attachments.remove(&attachment_id);
+                let cur_lang = shell.settings.language;
+                match res {
+                    Ok(rep) => {
+                        shell.active_attachments =
+                            load_attachment_metas(&shell.vault, &shell.selected_msg_id);
+                        shell.quarantine_entries = shell
+                            .vault
+                            .list_quarantined_attachments()
+                            .unwrap_or_default();
+                        shell.reload_messages_from_vault(cx);
+                        shell.status_note = if cur_lang.is_zh() {
+                            format!(
+                                "附件扫描完成（{}）：{}",
+                                mail_core::presentation::scan_state_label(cur_lang, rep.state),
+                                rep.detail
+                            )
+                        } else {
+                            format!("Scan {:?}: {}", rep.state, rep.detail)
+                        };
+                    }
+                    Err(e) => {
+                        shell.status_note = if cur_lang.is_zh() {
+                            format!("附件扫描失败：{e}")
+                        } else {
+                            format!("Attachment scan error: {e}")
+                        };
+                    }
+                }
+                if let Some(existing) = shell.open_check_modal.clone() {
+                    if existing.attachment_id == attachment_id {
+                        shell.open_attachment_policy_check_modal(
+                            &existing.message_id,
+                            &existing.part_id,
+                            &existing.attachment_id,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_pdf_preview_async(
+        &mut self,
+        message_id: String,
+        account_id: String,
+        attachment_id: String,
+        part_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.settings.language;
+        if self.previewing_pdf_attachment.as_deref() == Some(attachment_id.as_str()) {
+            return;
+        }
+        self.previewing_pdf_attachment = Some(attachment_id.clone());
+        self.status_note = mail_core::presentation::tr(
+            lang,
+            "Rendering sandboxed PDF preview in background…",
+            "正在后台沙箱解析并渲染 PDF 预览…",
+        )
+        .to_owned();
+        cx.notify();
+
+        let vault = self.vault.clone();
+        let supervisor = self.supervisor.clone();
+        let dark = self.settings.dark_html_adapt;
+        let vw = self.last_reader_viewport_w;
+        let msg_id_bg = message_id.clone();
+        let part_id_bg = part_id.clone();
+        let att_id_bg = attachment_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (fname, bytes) =
+                        vault.load_pdf_bytes_for_preview(&msg_id_bg, &part_id_bg)?;
+                    let mut guard = supervisor
+                        .lock()
+                        .map_err(|_| "Worker supervisor lock poisoned".to_owned())?;
+                    guard.preview_pdf_attachment(&crate::worker_client::PdfPreviewJobInput {
+                        account_id: &account_id,
+                        attachment_id: &att_id_bg,
+                        filename: &fname,
+                        raw_pdf: &bytes,
+                        viewport_width_px: vw,
+                        scale_factor_milli: 1000,
+                        dark_mode_adapt: dark,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.previewing_pdf_attachment.as_deref() == Some(attachment_id.as_str()) {
+                    shell.previewing_pdf_attachment = None;
+                }
+                let cur_lang = shell.settings.language;
+                match res {
+                    Ok(pdf_res) => {
+                        shell.status_note = if cur_lang.is_zh() {
+                            format!(
+                                "沙箱 PDF 预览就绪：共 {} 页，剥离 {} 项主动内容",
+                                pdf_res.result.page_count,
+                                pdf_res.result.stripped_threats.len()
+                            )
+                        } else {
+                            format!(
+                                "Sandboxed PDF preview: {} page(s), {} stripped threats",
+                                pdf_res.result.page_count,
+                                pdf_res.result.stripped_threats.len()
+                            )
+                        };
+                        shell.active_pdf_preview = Some((message_id, pdf_res));
+                    }
+                    Err(e) => {
+                        shell.status_note = if cur_lang.is_zh() {
+                            format!("沙箱 PDF 预览失败：{e}")
+                        } else {
+                            format!("Sandboxed PDF preview error: {e}")
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_attachment_policy_check_modal(
+        &mut self,
+        message_id: &str,
+        part_id: &str,
+        attachment_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        use mail_security::attachment_policy::OpenPolicyDecision;
+
+        let is_scanning = self.scanning_attachments.contains(attachment_id);
+        let meta = self
+            .active_attachments
+            .iter()
+            .find(|a| a.part_id == part_id)
+            .cloned();
+        let filename = meta
+            .as_ref()
+            .map(|m| m.filename.clone())
+            .unwrap_or_else(|| part_id.to_owned());
+        let mime_type = meta
+            .as_ref()
+            .map(|m| m.mime_type.clone())
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let size_bytes = meta.as_ref().map(|m| m.size_bytes).unwrap_or(0);
+        let scan_engine = meta.as_ref().and_then(|m| m.scan_engine.clone());
+        let scan_state = meta
+            .as_ref()
+            .map(|m| m.scan_state)
+            .unwrap_or(ScanState::Unscanned);
+        let scan_detail = meta.as_ref().and_then(|m| m.scan_detail.clone());
+
+        let (
+            decision_tone,
+            decision_title_en,
+            decision_title_zh,
+            decision_detail_en,
+            decision_detail_zh,
+            can_save,
+        ) = if is_scanning {
+            (
+                BadgeTone::Warning,
+                "Background Scan In Progress".to_owned(),
+                "后台杀毒扫描进行中".to_owned(),
+                "Antivirus scanning is running in the background. Wait for verification before saving or opening.".to_owned(),
+                "杀毒引擎正在后台扫描该附件，尚未完成验证。建议等待扫描结束后再保存或打开。".to_owned(),
+                true,
+            )
+        } else {
+            match self.vault.evaluate_attachment_open(attachment_id) {
+                Ok(OpenPolicyDecision::BlockedInfected { reason }) => (
+                    BadgeTone::Danger,
+                    "Blocked: Infected Attachment".to_owned(),
+                    "已拦截：检出恶意附件".to_owned(),
+                    reason.clone(),
+                    format!("安全策略拦截（已隔离）：{reason}"),
+                    false,
+                ),
+                Ok(OpenPolicyDecision::SanitizedWorkerOrTextOnly { reason }) => (
+                    BadgeTone::Warning,
+                    "Browser Launch Blocked (HTML/SVG)".to_owned(),
+                    "禁止浏览器直接打开（HTML/SVG）".to_owned(),
+                    reason.clone(),
+                    format!("禁止在系统浏览器直接打开，仅允许沙箱/纯文本查看：{reason}"),
+                    true,
+                ),
+                Ok(OpenPolicyDecision::SaveOnlyWithConfirmation { reason }) => (
+                    BadgeTone::Danger,
+                    "Executable / Script — Save-Only with Confirmation".to_owned(),
+                    "可执行文件 / 脚本：禁止直接打开".to_owned(),
+                    reason.clone(),
+                    format!("高危可执行文件或脚本不可直接打开，仅限确认后另存：{reason}"),
+                    true,
+                ),
+                Ok(OpenPolicyDecision::Allowed { caution }) => match caution {
+                    Some(msg) if scan_state != ScanState::EngineVerifiedNoDetection => (
+                        BadgeTone::Warning,
+                        "Caution: Not Engine-Verified Yet".to_owned(),
+                        "提醒：尚未通过杀毒引擎验证".to_owned(),
+                        format!(
+                            "{msg}. Run Scan before saving or opening this attachment."
+                        ),
+                        format!(
+                            "当前状态为「{}」（未经本地杀毒引擎验证），建议先点击「立即扫描」后再导出或打开。",
+                            mail_core::presentation::scan_state_label(
+                                mail_core::domain::UiLanguage::ZhCn,
+                                scan_state
+                            )
+                        ),
+                        true,
+                    ),
+                    Some(msg) => (
+                        BadgeTone::Warning,
+                        "Allowed with Caution".to_owned(),
+                        "允许（含安全提示）".to_owned(),
+                        msg.clone(),
+                        msg,
+                        true,
+                    ),
+                    None => (
+                        BadgeTone::Success,
+                        "Passed Open Policy Check".to_owned(),
+                        "打开校验通过".to_owned(),
+                        "Engine-verified clean and passed file-type safety checks. Safe to Save As or preview.".to_owned(),
+                        "已通过本地杀毒引擎验证且符合文件类型安全策略，可安全另存导出或预览。".to_owned(),
+                        true,
+                    ),
+                },
+                Err(e) => (
+                    BadgeTone::Warning,
+                    "Policy Check Notice".to_owned(),
+                    "打开校验提示".to_owned(),
+                    format!("Policy check note: {e}"),
+                    format!("打开校验未能完成：{e}"),
+                    false,
+                ),
+            }
+        };
+
+        let cur_lang = self.settings.language;
+        self.status_note = if cur_lang.is_zh() {
+            format!("{decision_title_zh}：{decision_detail_zh}")
+        } else {
+            format!("{decision_title_en}: {decision_detail_en}")
+        };
+
+        self.open_check_modal = Some(AttachmentOpenCheckModalState {
+            attachment_id: attachment_id.to_owned(),
+            message_id: message_id.to_owned(),
+            part_id: part_id.to_owned(),
+            filename,
+            mime_type,
+            size_bytes,
+            scan_engine,
+            scan_state,
+            scan_detail,
+            is_scanning,
+            decision_tone,
+            decision_title_en,
+            decision_title_zh,
+            decision_detail_en,
+            decision_detail_zh,
+            can_save,
+            can_scan: !is_scanning && scan_state != ScanState::Infected,
+        });
+        cx.notify();
+    }
+
     pub(crate) fn save_attachment_via_dialog(
         &mut self,
         message_id: &str,
         part_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let attachment_id = format!("{message_id}-{part_id}");
+        let is_scanning = self.scanning_attachments.contains(&attachment_id);
         match self.vault.load_attachment_bytes_for_save(message_id, part_id) {
             Ok((filename, bytes, scan_state)) => {
                 let clean_name = sanitize_suggested_filename(&filename);
-                if scan_state == ScanState::EngineVerifiedNoDetection {
+                if !is_scanning && scan_state == ScanState::EngineVerifiedNoDetection {
                     self.prompt_save_bytes(clean_name, bytes, "attachment", cx);
                 } else {
                     self.pending_save_confirm = Some(PendingSaveConfirmation {
+                        attachment_id,
+                        message_id: message_id.to_owned(),
+                        part_id: part_id.to_owned(),
                         filename: clean_name,
                         bytes,
                         scan_state,
+                        is_scanning,
+                        action_kind: PendingAttachmentActionKind::SaveAs,
                     });
                     cx.notify();
                 }
@@ -3443,6 +3766,30 @@ impl TmailShell {
             }
             if self.pending_save_confirm.is_some() {
                 self.pending_save_confirm = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.open_check_modal.is_some() {
+                self.open_check_modal = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.v29.snapshots_modal_open {
+                self.v29.snapshots_modal_open = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.v29.reset_settings_confirm_open {
+                self.v29.reset_settings_confirm_open = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.v29.factory_reset_modal_open {
+                self.v29.factory_reset_modal_open = false;
                 cx.notify();
                 cx.stop_propagation();
                 return;

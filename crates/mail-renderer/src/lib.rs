@@ -11,6 +11,7 @@ pub mod cjk_fonts;
 pub mod cpu_scene;
 pub mod css_sanitize;
 pub mod dark_mode;
+pub mod inline_image_cdr;
 pub mod pdf_preview;
 pub mod pipeline;
 pub mod pre_scan;

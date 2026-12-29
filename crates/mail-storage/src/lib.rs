@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup_format;
 pub mod blob_store;
 pub mod credentials;
 pub mod crypto;

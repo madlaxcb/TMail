@@ -18,8 +18,8 @@ use std::time::Duration;
 use url::Url;
 
 /// Current client release version & strictly monotonic anti-downgrade sequence.
-pub const CURRENT_APP_VERSION: &str = "2.8.1";
-pub const CURRENT_RELEASE_SEQ: u64 = 47;
+pub const CURRENT_APP_VERSION: &str = "2.9.2";
+pub const CURRENT_RELEASE_SEQ: u64 = 51;
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_SIG_BYTES: usize = 16 * 1024;
