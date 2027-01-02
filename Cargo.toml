@@ -38,8 +38,9 @@ anyrender_vello_cpu = { version = "0.20.0", default-features = false }
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 parley = { version = "0.14.0", default-features = false, features = ["std", "system"] }
 fontique = { version = "0.14.0", default-features = false, features = ["fontconfig-dlopen"] }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico", "bmp"] }
 jpeg-decoder = "0.3.2"
+resvg = { version = "0.46.0", default-features = false }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled-sqlcipher", "modern_sqlite"] }
 sqlcipher-src = "421.0.0"
 cc = "1.2"

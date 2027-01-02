@@ -322,10 +322,14 @@ mod enabled {
     use super::*;
     use crate::tls::StrictTlsConnector;
     use base64::Engine as _;
+    use flate2::read::{GzDecoder, ZlibDecoder};
     use image::ImageFormat;
-    use std::io::{Cursor, Write};
+    use std::io::{Cursor, Read, Write};
     use std::net::TcpStream;
     use std::time::Instant;
+
+    const MAX_SVG_BYTES: usize = 256 * 1024;
+    const MAX_SVG_RENDER_DIM: u32 = 1024;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PassiveBitmapKind {
@@ -334,22 +338,148 @@ mod enabled {
         Gif,
         Webp,
         Ico,
+        Bmp,
+        Svg,
     }
 
-    /// Verifies passive bitmap magic bytes; explicitly rejects SVG, HTML, and unknown formats.
+    fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+        bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+    }
+
+    fn is_likely_svg_text(bytes: &[u8]) -> bool {
+        let head = strip_utf8_bom(bytes);
+        let head_trim = std::str::from_utf8(&head[..head.len().min(512)])
+            .unwrap_or("")
+            .trim_start()
+            .to_ascii_lowercase();
+        head_trim.starts_with("<svg")
+            || (head_trim.starts_with("<?xml") && head_trim.contains("<svg"))
+    }
+
+    /// Scans SVG text strictly before handing it to `usvg`, rejecting active content,
+    /// entity expansion, `<foreignObject>`, inline event handlers, and external URLs.
+    fn validate_static_svg_source(bytes: &[u8]) -> Result<&str, String> {
+        if bytes.len() > MAX_SVG_BYTES {
+            return Err(format!("remote SVG exceeds {} KiB limit", MAX_SVG_BYTES / 1024));
+        }
+        let text = std::str::from_utf8(strip_utf8_bom(bytes))
+            .map_err(|_| "remote SVG is not valid UTF-8".to_owned())?;
+        let lower = text.to_ascii_lowercase();
+        // Allow standard XML SVG namespace declarations while blocking every other external ref.
+        let scrubbed = lower
+            .replace("http://www.w3.org/2000/svg", "")
+            .replace("https://www.w3.org/2000/svg", "")
+            .replace("http://www.w3.org/1999/xlink", "")
+            .replace("https://www.w3.org/1999/xlink", "")
+            .replace("http://www.w3.org/2000/xmlns/", "")
+            .replace("http://www.w3.org/xml/1998/namespace", "");
+        for banned in [
+            "<!doctype",
+            "<!entity",
+            "<script",
+            "<foreignobject",
+            "<iframe",
+            "<object",
+            "<embed",
+            "javascript:",
+            "vbscript:",
+            "@import",
+            "http://",
+            "https://",
+            "file://",
+            "data:image/svg",
+            "data:text/html",
+        ] {
+            if scrubbed.contains(banned) {
+                return Err(format!("remote SVG rejected forbidden token `{banned}`"));
+            }
+        }
+        // Reject inline DOM event attributes such as `onload=`, `onerror=`, `onclick=`.
+        let sb = scrubbed.as_bytes();
+        let mut i = 0usize;
+        while i + 3 < sb.len() {
+            if (sb[i].is_ascii_whitespace() || matches!(sb[i], b'<' | b'/' | b'"' | b'\''))
+                && sb[i + 1] == b'o'
+                && sb[i + 2] == b'n'
+                && sb[i + 3].is_ascii_alphabetic()
+            {
+                let mut j = i + 3;
+                while j < sb.len() && sb[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                while j < sb.len() && sb[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < sb.len() && sb[j] == b'=' {
+                    return Err("remote SVG rejected inline event handler attribute".to_owned());
+                }
+            }
+            i += 1;
+        }
+        if !scrubbed.contains("<svg") {
+            return Err("remote payload missing <svg root element".to_owned());
+        }
+        Ok(text)
+    }
+
+    fn format_magic_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(8);
+        for b in bytes.iter().take(4) {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02X}");
+        }
+        out
+    }
+
+    fn maybe_decompress_image_payload<'a>(
+        bytes: &'a [u8],
+        content_encoding: Option<&str>,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+        let enc = content_encoding.unwrap_or("").trim().to_ascii_lowercase();
+        let is_gzip = enc.contains("gzip")
+            || enc.contains("x-gzip")
+            || bytes.starts_with(&[0x1F, 0x8B, 0x08]);
+        let is_deflate = !is_gzip && enc.contains("deflate");
+        if is_gzip {
+            let dec = GzDecoder::new(bytes);
+            let mut out = Vec::new();
+            dec.take((MAX_SINGLE_IMAGE_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("gzip image decompression failed: {e}"))?;
+            if out.len() > MAX_SINGLE_IMAGE_BYTES {
+                return Err("decompressed gzip image exceeded 10 MiB limit".to_owned());
+            }
+            return Ok(std::borrow::Cow::Owned(out));
+        }
+        if is_deflate {
+            let dec = ZlibDecoder::new(bytes);
+            let mut out = Vec::new();
+            dec.take((MAX_SINGLE_IMAGE_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("deflate image decompression failed: {e}"))?;
+            if out.len() > MAX_SINGLE_IMAGE_BYTES {
+                return Err("decompressed deflate image exceeded 10 MiB limit".to_owned());
+            }
+            return Ok(std::borrow::Cow::Owned(out));
+        }
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+
+    /// Verifies passive bitmap magic bytes; explicitly rejects HTML and unknown formats.
+    /// Safe SVG payloads are handled separately via `decode_image_with_meta` (zero-egress CDR).
     pub fn detect_passive_bitmap_magic(bytes: &[u8]) -> Result<PassiveBitmapKind, String> {
         if bytes.len() < 4 {
             return Err("remote image payload too short".to_owned());
         }
-        let head_trim = std::str::from_utf8(&bytes[..bytes.len().min(64)])
+        let head = strip_utf8_bom(bytes);
+        let head_trim = std::str::from_utf8(&head[..head.len().min(64)])
             .unwrap_or("")
             .trim_start()
             .to_ascii_lowercase();
-        if head_trim.starts_with("<svg")
-            || head_trim.starts_with("<?xml")
-            || head_trim.starts_with("<!doctype")
-            || head_trim.starts_with("<html")
-        {
+        if head_trim.starts_with("<!doctype") || head_trim.starts_with("<html") {
+            return Err("remote HTML payload rejected by passive bitmap filter".to_owned());
+        }
+        if head_trim.starts_with("<svg") || head_trim.starts_with("<?xml") {
             return Err("remote SVG/HTML payload rejected by passive bitmap filter".to_owned());
         }
         if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -367,7 +497,62 @@ mod enabled {
         if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
             return Ok(PassiveBitmapKind::Ico);
         }
+        if bytes.starts_with(b"BM") && bytes.len() >= 26 {
+            return Ok(PassiveBitmapKind::Bmp);
+        }
         Err("unsupported or non-bitmap remote payload magic bytes".to_owned())
+    }
+
+    fn rasterize_safe_svg_to_rgba(
+        bytes: &[u8],
+        sem: &DecodeByteSemaphore,
+    ) -> Result<image::RgbaImage, String> {
+        let svg_text = validate_static_svg_source(bytes)?;
+        let opts = resvg::usvg::Options {
+            resources_dir: None,
+            image_href_resolver: resvg::usvg::ImageHrefResolver {
+                resolve_data: Box::new(|_, _, _| None),
+                resolve_string: Box::new(|_, _| None),
+            },
+            ..resvg::usvg::Options::default()
+        };
+        let tree = resvg::usvg::Tree::from_str(svg_text, &opts)
+            .map_err(|e| format!("SVG vector parse failed: {e}"))?;
+        let raw_size = tree.size();
+        let src_w = raw_size.width().max(1.0);
+        let src_h = raw_size.height().max(1.0);
+        if !src_w.is_finite() || !src_h.is_finite() {
+            return Err("SVG declared non-finite dimensions".to_owned());
+        }
+        let max_dim = src_w.max(src_h);
+        let scale = if max_dim > (MAX_SVG_RENDER_DIM as f32) {
+            (MAX_SVG_RENDER_DIM as f32) / max_dim
+        } else {
+            1.0
+        };
+        let out_w = ((src_w * scale).ceil() as u32).clamp(1, MAX_SVG_RENDER_DIM);
+        let out_h = ((src_h * scale).ceil() as u32).clamp(1, MAX_SVG_RENDER_DIM);
+        let est_bytes = (out_w as usize)
+            .saturating_mul(out_h as usize)
+            .saturating_mul(4);
+        let _permit = sem.acquire(est_bytes)?;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(out_w, out_h)
+            .ok_or_else(|| "allocate SVG raster pixmap failed".to_owned())?;
+        let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        // Convert premultiplied RGBA from tiny-skia to straight RGBA for `image::RgbaImage`.
+        let mut rgba = pixmap.take();
+        for px in rgba.chunks_exact_mut(4) {
+            let a = px[3];
+            if a > 0 && a < 255 {
+                let af = 255.0 / f32::from(a);
+                px[0] = (f32::from(px[0]) * af).round().min(255.0) as u8;
+                px[1] = (f32::from(px[1]) * af).round().min(255.0) as u8;
+                px[2] = (f32::from(px[2]) * af).round().min(255.0) as u8;
+            }
+        }
+        image::RgbaImage::from_raw(out_w, out_h, rgba)
+            .ok_or_else(|| "SVG raster buffer dimension mismatch".to_owned())
     }
 
     #[derive(Debug, Clone)]
@@ -386,12 +571,61 @@ mod enabled {
         let kind = detect_passive_bitmap_magic(bytes)?;
         let rgba_img = match kind {
             PassiveBitmapKind::Jpeg => decode_jpeg_with_idct(bytes, sem)?,
+            PassiveBitmapKind::Svg => rasterize_safe_svg_to_rgba(bytes, sem)?,
             PassiveBitmapKind::Png
             | PassiveBitmapKind::Gif
             | PassiveBitmapKind::Webp
-            | PassiveBitmapKind::Ico => decode_standard_raster(bytes, kind, sem)?,
+            | PassiveBitmapKind::Ico
+            | PassiveBitmapKind::Bmp => decode_standard_raster(bytes, kind, sem)?,
         };
 
+        let (w, h) = rgba_img.dimensions();
+        let mut png_bytes = Vec::new();
+        rgba_img
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .map_err(|e| format!("re-encode safe PNG failed: {e}"))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        Ok(DecodedSafeBitmap {
+            width: w,
+            height: h,
+            png_data_uri: format!("data:image/png;base64,{b64}"),
+        })
+    }
+
+    /// Decodes a fetched remote image payload using HTTP framing metadata:
+    /// transparently decompresses bounded `gzip`/`deflate`, converts safe static SVG
+    /// vectors to PNG via `resvg`, and includes non-sensitive diagnostics on rejection.
+    pub fn decode_image_with_meta(
+        raw_bytes: &[u8],
+        content_type: Option<&str>,
+        content_encoding: Option<&str>,
+        sem: &DecodeByteSemaphore,
+    ) -> Result<DecodedSafeBitmap, String> {
+        let payload = maybe_decompress_image_payload(raw_bytes, content_encoding)?;
+        let ct_lower = content_type.unwrap_or("").trim().to_ascii_lowercase();
+        let is_svg_ct = ct_lower.contains("image/svg");
+        let rgba_img = if is_svg_ct || is_likely_svg_text(&payload) {
+            rasterize_safe_svg_to_rgba(&payload, sem)?
+        } else {
+            match detect_passive_bitmap_magic(&payload) {
+                Ok(PassiveBitmapKind::Jpeg) => decode_jpeg_with_idct(&payload, sem)?,
+                Ok(PassiveBitmapKind::Svg) => rasterize_safe_svg_to_rgba(&payload, sem)?,
+                Ok(kind) => decode_standard_raster(&payload, kind, sem)?,
+                Err(err) => {
+                    let ct_diag = if ct_lower.is_empty() {
+                        "none"
+                    } else {
+                        ct_lower.split(';').next().unwrap_or("none").trim()
+                    };
+                    let ce_diag = content_encoding
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("none");
+                    let magic = format_magic_hex(&payload);
+                    return Err(format!("{err} (ct={ct_diag} ce={ce_diag} magic={magic})"));
+                }
+            }
+        };
         let (w, h) = rgba_img.dimensions();
         let mut png_bytes = Vec::new();
         rgba_img
@@ -514,7 +748,8 @@ mod enabled {
             PassiveBitmapKind::Gif => ImageFormat::Gif,
             PassiveBitmapKind::Webp => ImageFormat::WebP,
             PassiveBitmapKind::Ico => ImageFormat::Ico,
-            PassiveBitmapKind::Jpeg => unreachable!(),
+            PassiveBitmapKind::Bmp => ImageFormat::Bmp,
+            PassiveBitmapKind::Jpeg | PassiveBitmapKind::Svg => unreachable!(),
         };
         let mut reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
         let mut limits = image::Limits::default();
@@ -627,19 +862,31 @@ mod enabled {
         let mut failed_reasons = HashMap::new();
 
         for raw_url in urls {
-            if let Err(err) = budget.reserve_request() {
-                blocked_count += 1;
-                failed_reasons.insert(raw_url.clone(), err.clone());
-                notes.push(err);
-                break;
-            }
             let host_for_log = Url::parse(raw_url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .unwrap_or_else(|| "invalid-url".to_owned());
+            if let Err(err) = budget.reserve_request() {
+                blocked_count += 1;
+                failed_reasons.insert(raw_url.clone(), err.clone());
+                notes.push(err.clone());
+                let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_ms,
+                    category: EgressCategory::RemoteImageProxy,
+                    target_host: host_for_log,
+                    reason: format!("Blocked by request budget: {err}"),
+                    bytes_sent: 0,
+                    allowed: false,
+                });
+                break;
+            }
 
             match fetch_single_pinned(connector, raw_url, allow_test_loopback, policy) {
-                Ok((body, sent_bytes, final_host)) => {
+                Ok(fetched) => {
+                    let body = fetched.body;
+                    let sent_bytes = fetched.bytes_sent;
+                    let final_host = fetched.final_host;
                     let dl_res = budget.record_download(body.len());
                     if let Err(err) = dl_res {
                         blocked_count += 1;
@@ -656,7 +903,12 @@ mod enabled {
                         });
                         continue;
                     }
-                    match decode_image_with_dual_quotas(&body, sem) {
+                    match decode_image_with_meta(
+                        &body,
+                        fetched.content_type.as_deref(),
+                        fetched.content_encoding.as_deref(),
+                        sem,
+                    ) {
                         Ok(decoded) => {
                             let px = u64::from(decoded.width) * u64::from(decoded.height);
                             if let Err(err) = budget.record_decoded_pixels(px) {
@@ -707,17 +959,17 @@ mod enabled {
                         }
                     }
                 }
-                Err(err) => {
+                Err((err_host, sent_bytes, err)) => {
                     blocked_count += 1;
                     failed_reasons.insert(raw_url.clone(), err.clone());
-                    notes.push(format!("{host_for_log}: {err}"));
+                    notes.push(format!("{err_host}: {err}"));
                     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
                         id: 0,
                         timestamp_ms: now_ms,
                         category: EgressCategory::RemoteImageProxy,
-                        target_host: host_for_log,
+                        target_host: err_host,
                         reason: format!("Blocked by anti-TOCTOU proxy: {err}"),
-                        bytes_sent: 0,
+                        bytes_sent: sent_bytes,
                         allowed: false,
                     });
                 }
@@ -733,41 +985,65 @@ mod enabled {
         }
     }
 
+    struct FetchedImageResponse {
+        body: Vec<u8>,
+        bytes_sent: u64,
+        final_host: String,
+        content_type: Option<String>,
+        content_encoding: Option<String>,
+    }
+
     /// Executes a manual-redirect HTTP/1.1 GET with per-hop DNS pinning & strict IP validation.
     fn fetch_single_pinned(
         connector: &StrictTlsConnector,
         initial_url: &str,
         allow_test_loopback: bool,
         policy: Option<&EnterprisePolicy>,
-    ) -> Result<(Vec<u8>, u64, String), String> {
+    ) -> Result<FetchedImageResponse, (String, u64, String)> {
         let mut current = Url::parse(initial_url.trim())
-            .map_err(|e| format!("invalid image URL: {e}"))?;
+            .map_err(|e| ("invalid-url".to_owned(), 0, format!("invalid image URL: {e}")))?;
         let started = Instant::now();
         let mut total_sent = 0u64;
+        let mut last_host = current
+            .host_str()
+            .unwrap_or("invalid-url")
+            .to_owned();
 
         for hop in 0..=MAX_REDIRECTS {
             if started.elapsed() >= TOTAL_DOWNLOAD_TIMEOUT {
-                return Err("remote image total download timeout (10s) exceeded".to_owned());
+                return Err((
+                    last_host,
+                    total_sent,
+                    "remote image total download timeout (10s) exceeded".to_owned(),
+                ));
             }
             let scheme = current.scheme().to_ascii_lowercase();
             if scheme != "https" && scheme != "http" {
-                return Err(format!("disallowed image scheme `{scheme}`"));
+                return Err((
+                    last_host,
+                    total_sent,
+                    format!("disallowed image scheme `{scheme}`"),
+                ));
             }
             let host = current
                 .host_str()
-                .ok_or_else(|| "remote image URL missing host".to_owned())?
+                .ok_or_else(|| (last_host.clone(), total_sent, "remote image URL missing host".to_owned()))?
                 .to_owned();
+            last_host = host.clone();
             if let Some(pol) = policy {
                 if !pol.is_egress_host_allowed(&host) {
-                    return Err(format!(
-                        "EnterprisePolicy blocked redirect/target host `{host}`"
+                    return Err((
+                        host.clone(),
+                        total_sent,
+                        format!("EnterprisePolicy blocked redirect/target host `{host}`"),
                     ));
                 }
             }
-            validate_hostname_not_internal(&host, allow_test_loopback)?;
+            validate_hostname_not_internal(&host, allow_test_loopback)
+                .map_err(|e| (host.clone(), total_sent, e))?;
             let port = current
                 .port_or_known_default()
-                .ok_or_else(|| "missing default port".to_owned())?;
+                .ok_or_else(|| (host.clone(), total_sent, "missing default port".to_owned()))?;
 
             let transport = crate::network::global_network_transport();
             let use_proxy = transport.should_use_proxy_for(&host);
@@ -789,25 +1065,22 @@ mod enabled {
             // Strip Cookie, Referer, Authorization, ETag/If-Modified-Since; no caching.
             // Include a fixed, non-fingerprinting User-Agent so CDNs do not reject with 403.
             let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Mozilla/5.0\r\nAccept: image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Mozilla/5.0\r\nAccept: image/png,image/jpeg,image/webp,image/gif,image/x-icon,image/bmp,image/svg+xml;q=0.5\r\nAccept-Encoding: identity\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             );
-            total_sent += req.len() as u64;
 
             let remaining = TOTAL_DOWNLOAD_TIMEOUT
                 .saturating_sub(started.elapsed())
                 .max(Duration::from_millis(200));
             let limits = crate::http_wire::HttpReadLimits::new(MAX_SINGLE_IMAGE_BYTES, remaining);
             let parsed_resp = if use_proxy {
-                // Strict SSRF policy (Fail-Closed): even with proxy enabled, resolve & validate
-                // every IP (DoH/DoT runs via proxy without local DNS leak) and pin the proxy
-                // target to the validated IP while preserving the original Host header & TLS SNI.
                 let pinned_addrs = resolve_and_validate_public_addrs(
                     &host,
                     port,
                     allow_test_loopback,
                     CONNECT_TIMEOUT,
                     &transport,
-                )?;
+                )
+                .map_err(|e| (host.clone(), total_sent, e))?;
                 let mut tcp_opt = None;
                 let mut last_err = String::from("no validated address attempted");
                 for addr in &pinned_addrs {
@@ -825,31 +1098,37 @@ mod enabled {
                         Err(e) => last_err = e,
                     }
                 }
-                let tcp = tcp_opt.ok_or(last_err)?;
+                let tcp = tcp_opt.ok_or_else(|| (host.clone(), total_sent, last_err))?;
                 if scheme == "https" {
-                    let mut tls = connector.upgrade_starttls(tcp, &host, remaining)?;
+                    let mut tls = connector
+                        .upgrade_starttls(tcp, &host, remaining)
+                        .map_err(|e| (host.clone(), total_sent, e))?;
                     tls.write_all(req.as_bytes())
                         .and_then(|_| tls.flush())
-                        .map_err(|e| format!("write proxied HTTPS image request failed: {e}"))?;
-                    crate::http_wire::read_http_response(&mut tls, &limits)?
+                        .map_err(|e| (host.clone(), total_sent, format!("write proxied HTTPS image request failed: {e}")))?;
+                    total_sent += req.len() as u64;
+                    crate::http_wire::read_http_response(&mut tls, &limits)
+                        .map_err(|e| (host.clone(), total_sent, e))?
                 } else {
                     let mut tcp = tcp;
                     let _ = tcp.set_read_timeout(Some(remaining));
                     let _ = tcp.set_write_timeout(Some(remaining));
                     tcp.write_all(req.as_bytes())
                         .and_then(|_| tcp.flush())
-                        .map_err(|e| format!("write proxied HTTP image request failed: {e}"))?;
-                    crate::http_wire::read_http_response(&mut tcp, &limits)?
+                        .map_err(|e| (host.clone(), total_sent, format!("write proxied HTTP image request failed: {e}")))?;
+                    total_sent += req.len() as u64;
+                    crate::http_wire::read_http_response(&mut tcp, &limits)
+                        .map_err(|e| (host.clone(), total_sent, e))?
                 }
             } else {
-                // Resolve DNS once per hop (honoring custom/DoT/DoH DNS) and validate every IP before connecting.
                 let pinned_addrs = resolve_and_validate_public_addrs(
                     &host,
                     port,
                     allow_test_loopback,
                     CONNECT_TIMEOUT,
                     &transport,
-                )?;
+                )
+                .map_err(|e| (host.clone(), total_sent, e))?;
                 if scheme == "https" {
                     let mut tls_opt = None;
                     let mut last_err = String::from("no validated address attempted");
@@ -863,11 +1142,13 @@ mod enabled {
                             Err(e) => last_err = e,
                         }
                     }
-                    let mut tls = tls_opt.ok_or(last_err)?;
+                    let mut tls = tls_opt.ok_or_else(|| (host.clone(), total_sent, last_err))?;
                     tls.write_all(req.as_bytes())
                         .and_then(|_| tls.flush())
-                        .map_err(|e| format!("write HTTPS image request failed: {e}"))?;
-                    crate::http_wire::read_http_response(&mut tls, &limits)?
+                        .map_err(|e| (host.clone(), total_sent, format!("write HTTPS image request failed: {e}")))?;
+                    total_sent += req.len() as u64;
+                    crate::http_wire::read_http_response(&mut tls, &limits)
+                        .map_err(|e| (host.clone(), total_sent, e))?
                 } else {
                     let mut tcp_opt = None;
                     let mut last_err = String::from("no validated address attempted");
@@ -881,46 +1162,58 @@ mod enabled {
                         }
                     }
                     let mut tcp = tcp_opt.ok_or_else(|| {
-                        format!("connect pinned HTTP `{host}` failed: {last_err}")
+                        (host.clone(), total_sent, format!("connect pinned HTTP `{host}` failed: {last_err}"))
                     })?;
                     let _ = tcp.set_read_timeout(Some(remaining));
                     let _ = tcp.set_write_timeout(Some(remaining));
                     tcp.write_all(req.as_bytes())
                         .and_then(|_| tcp.flush())
-                        .map_err(|e| format!("write HTTP image request failed: {e}"))?;
-                    crate::http_wire::read_http_response(&mut tcp, &limits)?
+                        .map_err(|e| (host.clone(), total_sent, format!("write HTTP image request failed: {e}")))?;
+                    total_sent += req.len() as u64;
+                    crate::http_wire::read_http_response(&mut tcp, &limits)
+                        .map_err(|e| (host.clone(), total_sent, e))?
                 }
             };
 
-            if parsed_resp
-                .header("content-type")
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("svg"))
-            {
-                return Err("rejected remote image/svg+xml Content-Type".to_owned());
-            }
             let status = parsed_resp.status;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if hop >= MAX_REDIRECTS {
-                    return Err(format!("exceeded MAX_REDIRECTS ({MAX_REDIRECTS})"));
+                    return Err((
+                        host,
+                        total_sent,
+                        format!("exceeded MAX_REDIRECTS ({MAX_REDIRECTS})"),
+                    ));
                 }
-                let loc = parsed_resp
-                    .header("location")
-                    .ok_or_else(|| "redirect response missing Location header".to_owned())?;
-                current = current
-                    .join(loc)
-                    .map_err(|e| format!("invalid redirect Location `{loc}`: {e}"))?;
+                let loc = parsed_resp.header("location").ok_or_else(|| {
+                    (host.clone(), total_sent, "redirect response missing Location header".to_owned())
+                })?;
+                current = current.join(loc).map_err(|e| {
+                    (host.clone(), total_sent, format!("invalid redirect Location `{loc}`: {e}"))
+                })?;
                 continue;
             }
             if status != 200 {
-                return Err(format!("remote image HTTP status {status}"));
+                return Err((host, total_sent, format!("remote image HTTP status {status}")));
             }
             if parsed_resp.body.len() > MAX_SINGLE_IMAGE_BYTES {
-                return Err("remote image body exceeded 10 MiB limit".to_owned());
+                return Err((
+                    host,
+                    total_sent,
+                    "remote image body exceeded 10 MiB limit".to_owned(),
+                ));
             }
-            return Ok((parsed_resp.body, total_sent, host));
+            let content_type = parsed_resp.header("content-type").map(str::to_owned);
+            let content_encoding = parsed_resp.header("content-encoding").map(str::to_owned);
+            return Ok(FetchedImageResponse {
+                body: parsed_resp.body,
+                bytes_sent: total_sent,
+                final_host: host,
+                content_type,
+                content_encoding,
+            });
         }
 
-        Err("remote image redirect loop aborted".to_owned())
+        Err((last_host, total_sent, "remote image redirect loop aborted".to_owned()))
     }
 
     pub(crate) fn validate_hostname_not_internal(
@@ -970,7 +1263,7 @@ mod enabled {
 
 #[cfg(feature = "remote-content")]
 pub use enabled::{
-    DecodedSafeBitmap, PassiveBitmapKind, decode_image_with_dual_quotas,
+    DecodedSafeBitmap, PassiveBitmapKind, decode_image_with_dual_quotas, decode_image_with_meta,
     detect_passive_bitmap_magic, fetch_remote_images_for_message,
 };
 
@@ -1251,8 +1544,8 @@ mod tests {
                     if req_s.contains("/redirect-priv") {
                         let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\n";
                         let _ = sock.write_all(resp.as_bytes());
-                    } else if req_s.contains("/svg") {
-                        let body = b"<svg></svg>";
+                    } else if req_s.starts_with("GET /svg ") {
+                        let body = b"<svg><script>alert(1)</script></svg>";
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
@@ -1298,7 +1591,11 @@ mod tests {
         batch.push(format!("http://127.0.0.1:{port}/svg"));
 
         let summary = enabled::fetch_remote_images_for_test_loopback(&db, &conn, &sem, &batch, 200);
-        assert_eq!(summary.fetched_count, 60);
+        assert_eq!(
+            summary.fetched_count, 60,
+            "notes={:?} failed={:?}",
+            summary.notes, summary.failed_reasons
+        );
         assert_eq!(summary.blocked_count, 2);
         assert_eq!(sem.current_in_use(), 0);
         let ledger = db.recent_ledger_entries(100).unwrap();
@@ -1411,5 +1708,74 @@ mod tests {
         let _ = srv.join();
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "remote-content")]
+    #[test]
+    fn decodes_gzip_png_safe_svg_cdr_and_bmp_while_blocking_malicious_svg() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::{Cursor, Write};
+
+        let sem = DecodeByteSemaphore::new(GLOBAL_DECODE_BYTE_BUDGET);
+
+        // 1. Gzip-compressed PNG (CDN Content-Encoding: gzip) decodes cleanly.
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 120, 240, 255]))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&png).unwrap();
+        let gz_png = gz.finish().unwrap();
+        let dec_gz = decode_image_with_meta(&gz_png, Some("image/png"), Some("gzip"), &sem)
+            .expect("gzip PNG should decode");
+        assert_eq!((dec_gz.width, dec_gz.height), (8, 8));
+        assert!(dec_gz.png_data_uri.starts_with("data:image/png;base64,"));
+
+        // 2. Clean static SVG with standard XML namespace rasterizes to static PNG.
+        let clean_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" fill="blue"/><circle cx="16" cy="16" r="8" fill="white"/></svg>"#;
+        let dec_svg = decode_image_with_meta(clean_svg, Some("image/svg+xml"), None, &sem)
+            .expect("clean pure-vector SVG should CDR to PNG");
+        assert_eq!((dec_svg.width, dec_svg.height), (32, 32));
+        assert!(dec_svg.png_data_uri.starts_with("data:image/png;base64,"));
+
+        // 3. Gzip-compressed safe SVG also works.
+        let mut gz_svg_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_svg_enc.write_all(clean_svg).unwrap();
+        let gz_svg = gz_svg_enc.finish().unwrap();
+        let dec_gz_svg = decode_image_with_meta(&gz_svg, Some("image/svg+xml"), Some("gzip"), &sem)
+            .expect("gzipped clean SVG should CDR to PNG");
+        assert_eq!((dec_gz_svg.width, dec_gz_svg.height), (32, 32));
+
+        // 4. Malicious SVGs are strictly blocked.
+        for evil in [
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#.as_slice(),
+            br#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><html></html></foreignObject></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" onload="evil()"><rect width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.invalid/track.png"/></svg>"#.as_slice(),
+        ] {
+            assert!(
+                decode_image_with_meta(evil, Some("image/svg+xml"), None, &sem).is_err(),
+                "malicious SVG must be blocked: {}",
+                String::from_utf8_lossy(evil)
+            );
+        }
+
+        // 5. BMP decodes and CDR re-encodes to PNG.
+        let mut bmp = Vec::new();
+        image::RgbaImage::from_pixel(6, 4, image::Rgba([255, 0, 128, 255]))
+            .write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+            .unwrap();
+        let dec_bmp = decode_image_with_meta(&bmp, Some("image/bmp"), None, &sem)
+            .expect("BMP should decode");
+        assert_eq!((dec_bmp.width, dec_bmp.height), (6, 4));
+
+        // 6. Unknown non-bitmap payload reports ct/ce/magic diagnostics.
+        let err = decode_image_with_meta(b"NOT_AN_IMAGE", Some("application/octet-stream"), None, &sem)
+            .unwrap_err();
+        assert!(err.contains("ct=application/octet-stream"), "got: {err}");
+        assert!(err.contains("ce=none"), "got: {err}");
+        assert!(err.contains("magic=4E4F545F"), "got: {err}");
     }
 }

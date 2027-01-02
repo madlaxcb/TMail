@@ -75,6 +75,19 @@ pub struct TokenHttpReceipt {
     pub bytes_sent: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct TokenHttpError {
+    pub target_host: String,
+    pub bytes_sent: u64,
+    pub message: String,
+}
+
+impl std::fmt::Display for TokenHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Active RFC 8252 loopback listener waiting for a single OAuth2 redirect callback.
 pub struct LoopbackPkceSession {
     listener: TcpListener,
@@ -229,6 +242,16 @@ impl LoopbackPkceSession {
         code: &str,
         timeout: Duration,
     ) -> Result<TokenHttpReceipt, String> {
+        self.exchange_code_detailed(connector, code, timeout)
+            .map_err(|e| e.message)
+    }
+
+    pub fn exchange_code_detailed(
+        &self,
+        connector: &StrictTlsConnector,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<TokenHttpReceipt, TokenHttpError> {
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         form.append_pair("grant_type", "authorization_code")
             .append_pair("client_id", self.config.client_id.trim())
@@ -239,7 +262,7 @@ impl LoopbackPkceSession {
             form.append_pair("client_secret", sec);
         }
         let body = Zeroizing::new(form.finish());
-        post_token_form(connector, &self.config.token_endpoint, body.as_str(), timeout)
+        post_token_form_detailed(connector, &self.config.token_endpoint, body.as_str(), timeout)
     }
 }
 
@@ -250,6 +273,16 @@ pub fn refresh_oauth_token(
     refresh_token: &str,
     timeout: Duration,
 ) -> Result<TokenHttpReceipt, String> {
+    refresh_oauth_token_detailed(connector, config, refresh_token, timeout).map_err(|e| e.message)
+}
+
+/// Refreshes an OAuth2 access token, returning structured host/bytes metadata on failure for auditing.
+pub fn refresh_oauth_token_detailed(
+    connector: &StrictTlsConnector,
+    config: &OAuthProviderConfig,
+    refresh_token: &str,
+    timeout: Duration,
+) -> Result<TokenHttpReceipt, TokenHttpError> {
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     form.append_pair("grant_type", "refresh_token")
         .append_pair("client_id", config.client_id.trim())
@@ -258,7 +291,7 @@ pub fn refresh_oauth_token(
         form.append_pair("client_secret", sec);
     }
     let body = Zeroizing::new(form.finish());
-    post_token_form(connector, &config.token_endpoint, body.as_str(), timeout)
+    post_token_form_detailed(connector, &config.token_endpoint, body.as_str(), timeout)
 }
 
 #[derive(Deserialize)]
@@ -270,20 +303,32 @@ struct RawTokenResponse {
     error_description: Option<String>,
 }
 
-fn post_token_form(
+fn post_token_form_detailed(
     connector: &StrictTlsConnector,
     token_endpoint: &str,
     form_body: &str,
     timeout: Duration,
-) -> Result<TokenHttpReceipt, String> {
-    let url = Url::parse(token_endpoint).map_err(|e| format!("invalid token URL: {e}"))?;
-    if url.scheme() != "https" {
-        return Err("OAuth2 token endpoint must use HTTPS".to_owned());
-    }
+) -> Result<TokenHttpReceipt, TokenHttpError> {
+    let url = Url::parse(token_endpoint).map_err(|e| TokenHttpError {
+        target_host: "invalid-oauth-url".to_owned(),
+        bytes_sent: 0,
+        message: format!("invalid token URL: {e}"),
+    })?;
     let host = url
         .host_str()
-        .ok_or_else(|| "OAuth2 token endpoint missing host".to_owned())?
+        .ok_or_else(|| TokenHttpError {
+            target_host: "invalid-oauth-url".to_owned(),
+            bytes_sent: 0,
+            message: "OAuth2 token endpoint missing host".to_owned(),
+        })?
         .to_owned();
+    if url.scheme() != "https" {
+        return Err(TokenHttpError {
+            target_host: host,
+            bytes_sent: 0,
+            message: "OAuth2 token endpoint must use HTTPS".to_owned(),
+        });
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let mut path = url.path().to_owned();
     if let Some(q) = url.query() {
@@ -291,7 +336,13 @@ fn post_token_form(
         path.push_str(q);
     }
 
-    let mut tls = connector.connect_implicit_tls(&host, port, timeout)?;
+    let mut tls = connector
+        .connect_implicit_tls(&host, port, timeout)
+        .map_err(|message| TokenHttpError {
+            target_host: host.clone(),
+            bytes_sent: 0,
+            message,
+        })?;
     let host_hdr = if port == 443 {
         host.clone()
     } else {
@@ -301,27 +352,47 @@ fn post_token_form(
         "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form_body}",
         form_body.len()
     ));
-    tls.write_all(req.as_bytes())
-        .and_then(|_| tls.flush())
-        .map_err(|e| format!("write OAuth2 token request failed: {e}"))?;
-    let bytes_sent = req.len() as u64;
+    let mut bytes_sent = 0u64;
+    if let Err(e) = tls.write_all(req.as_bytes()).and_then(|_| tls.flush()) {
+        return Err(TokenHttpError {
+            target_host: host,
+            bytes_sent,
+            message: format!("write OAuth2 token request failed: {e}"),
+        });
+    }
+    bytes_sent = req.len() as u64;
 
     let limits = crate::http_wire::HttpReadLimits::new(MAX_HTTP_TOKEN_BYTES, timeout);
-    let resp = crate::http_wire::read_http_response(&mut tls, &limits)
-        .map_err(|e| format!("read OAuth2 token response failed: {e}"))?;
+    let resp = crate::http_wire::read_http_response(&mut tls, &limits).map_err(|e| {
+        TokenHttpError {
+            target_host: host.clone(),
+            bytes_sent,
+            message: format!("read OAuth2 token response failed: {e}"),
+        }
+    })?;
     let body_bytes = Zeroizing::new(resp.body);
 
-    let parsed: RawTokenResponse = serde_json::from_slice(&body_bytes)
-        .map_err(|e| format!("decode OAuth2 JSON failed: {e}"))?;
+    let parsed: RawTokenResponse =
+        serde_json::from_slice(&body_bytes).map_err(|e| TokenHttpError {
+            target_host: host.clone(),
+            bytes_sent,
+            message: format!("decode OAuth2 JSON failed: {e}"),
+        })?;
     if let Some(err) = parsed.error {
-        return Err(format!(
-            "OAuth2 token error `{err}`: {}",
-            parsed.error_description.unwrap_or_default()
-        ));
+        return Err(TokenHttpError {
+            target_host: host,
+            bytes_sent,
+            message: format!(
+                "OAuth2 token error `{err}`: {}",
+                parsed.error_description.unwrap_or_default()
+            ),
+        });
     }
-    let access_token = parsed
-        .access_token
-        .ok_or_else(|| "OAuth2 response missing access_token".to_owned())?;
+    let access_token = parsed.access_token.ok_or_else(|| TokenHttpError {
+        target_host: host.clone(),
+        bytes_sent,
+        message: "OAuth2 response missing access_token".to_owned(),
+    })?;
     Ok(TokenHttpReceipt {
         bundle: OAuthTokenBundle {
             access_token,

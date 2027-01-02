@@ -1130,6 +1130,11 @@ impl TmailShell {
                     .child({
                         let remote_node = (remote_count > 0).then(|| {
                             let loaded_n = self.resolved_remote_images.len();
+                            let cached_n = self
+                                .resolved_remote_images
+                                .keys()
+                                .filter(|k| self.cached_remote_image_urls.contains(*k))
+                                .count();
                             let failed_n = self.remote_failed_reasons.len();
                             let attempted = loaded_n > 0 || failed_n > 0;
                             let tone = if attempted && failed_n == 0 {
@@ -1147,6 +1152,18 @@ impl TmailShell {
                                         format!("已加载 {loaded_n}/{remote_count} 张远图（{failed_n} 张失败） {arrow}")
                                     } else {
                                         format!("Loaded {loaded_n}/{remote_count} Remote ({failed_n} Failed) {arrow}")
+                                    }
+                                } else if cached_n == loaded_n && loaded_n > 0 {
+                                    if lang.is_zh() {
+                                        format!("已从本地加密缓存加载 {loaded_n} 张远图（零外联） {arrow}")
+                                    } else {
+                                        format!("Loaded {loaded_n} Cached Remote Image(s) Offline {arrow}")
+                                    }
+                                } else if cached_n > 0 {
+                                    if lang.is_zh() {
+                                        format!("已加载 {loaded_n} 张远图（{cached_n} 张来自本地缓存） {arrow}")
+                                    } else {
+                                        format!("Loaded {loaded_n} Remote ({cached_n} Cached) {arrow}")
                                     }
                                 } else if lang.is_zh() {
                                     format!("已通过隐私代理加载 {loaded_n} 张远程图片 {arrow}")
@@ -1285,10 +1302,7 @@ impl TmailShell {
                                             };
                                             this.manual_dkim_note =
                                                 Some((tone, format!("Manual DKIM: {}", rep.detail)));
-                                            this.ledger_entries = this
-                                                .vault
-                                                .recent_ledger_entries(40)
-                                                .unwrap_or_default();
+                                            this.refresh_outbound_ledger();
                                             this.status_note = rep.detail;
                                         }
                                         Err(e) => {
@@ -1358,6 +1372,7 @@ impl TmailShell {
                     let u_copy = u.clone();
                     let u_display = u.clone();
                     let is_loaded = self.resolved_remote_images.contains_key(u);
+                    let is_from_cache = self.cached_remote_image_urls.contains(u);
                     let fail_reason = self.remote_failed_reasons.get(u).cloned();
                     let (ok_bg, ok_fg, ok_bdr) = p.badge_colors(BadgeTone::Success);
                     let (err_bg, err_fg, err_bdr) = p.badge_colors(BadgeTone::Warning);
@@ -1414,7 +1429,11 @@ impl TmailShell {
                                                         .border_color(ok_bdr)
                                                         .text_size(p.sp(10.0))
                                                         .text_color(ok_fg)
-                                                        .child(tr(lang, "Loaded", "已加载")),
+                                                        .child(if is_from_cache {
+                                                            tr(lang, "Cached", "本地缓存")
+                                                        } else {
+                                                            tr(lang, "Loaded", "已加载")
+                                                        }),
                                                 )
                                             })
                                             .when(fail_reason.is_some(), |d| {
@@ -1584,6 +1603,38 @@ impl TmailShell {
                                                 } else {
                                                     tr(lang, "Load Once", "本次加载")
                                                 }),
+                                        )
+                                    })
+                                    .when(!self.cached_remote_image_urls.is_empty(), |d| {
+                                        let clear_mid = msg.id.clone();
+                                        d.child(
+                                            div()
+                                                .id("btn-remote-popover-clear-cache")
+                                                .px(p.sp(8.0))
+                                                .py(p.sp(3.0))
+                                                .rounded(p.r_sm)
+                                                .bg(p.subtle_fill)
+                                                .border_1()
+                                                .border_color(p.border_subtle)
+                                                .text_size(p.sp(11.0))
+                                                .text_color(p.text_primary)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = this.vault.clear_remote_image_cache_for_message(&clear_mid);
+                                                    this.cached_remote_image_urls.clear();
+                                                    this.resolved_remote_images.clear();
+                                                    this.allow_remote_for_current = false;
+                                                    this.v29.data_overview = this.vault.data_dir_overview();
+                                                    this.status_note = tr(
+                                                        this.settings.language,
+                                                        "Cleared cached remote images for this message.",
+                                                        "已清除此邮件的本地加密远图缓存。",
+                                                    )
+                                                    .to_owned();
+                                                    this.dispatch_selected_render(cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(tr(lang, "Clear Msg Cache", "清除此邮件缓存")),
                                         )
                                     })
                                     .child(
@@ -1778,6 +1829,7 @@ impl TmailShell {
                                 .vault
                                 .list_quarantined_attachments()
                                 .unwrap_or_default();
+                            this.refresh_outbound_ledger();
                             this.security_center.active_tab = SecurityCenterTab::Quarantine;
                             this.active_tab = ActiveTab::SecurityCenter;
                             cx.notify();

@@ -42,9 +42,13 @@ impl TmailShell {
                     .text_color(fg)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = tab;
-                        this.schedule_idle_reclaim(cx);
-                        cx.notify();
+                        if tab == ActiveTab::Settings {
+                            this.open_settings_tab(cx);
+                        } else {
+                            this.active_tab = tab;
+                            this.schedule_idle_reclaim(cx);
+                            cx.notify();
+                        }
                     }))
                     .child(lucide_icon(icon_path, p.sp(13.0), fg))
                     .child(label),
@@ -57,7 +61,7 @@ impl TmailShell {
             BadgeTone::Warning
         };
         let (sb_bg, sb_fg, sb_border) = p.badge_colors(sandbox_tone);
-        let has_egress = !self.ledger_entries.is_empty();
+        let has_egress = self.ledger_total_count > 0;
         let (eg_bg, eg_fg, eg_border) = p.badge_colors(if has_egress {
             BadgeTone::Privacy
         } else {
@@ -346,10 +350,7 @@ impl TmailShell {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_ledger_popover = !this.show_ledger_popover;
                                             if this.show_ledger_popover {
-                                                this.ledger_entries = this
-                                                    .vault
-                                                    .recent_ledger_entries(20)
-                                                    .unwrap_or_default();
+                                                this.refresh_outbound_ledger();
                                                 this.whitelist_rules = this
                                                     .vault
                                                     .list_remote_whitelist()
@@ -364,7 +365,7 @@ impl TmailShell {
                                                 .bg(if has_egress { eg_fg } else { p.text_tertiary }),
                                         )
                                         .child(if has_egress {
-                                            format!("{} {}", tr(lang, "Egress:", "外联:"), self.ledger_entries.len())
+                                            format!("{} {}", tr(lang, "Egress:", "外联:"), self.ledger_total_count)
                                         } else {
                                             tr(lang, "Egress: 0", "外联: 0").to_owned()
                                         }),

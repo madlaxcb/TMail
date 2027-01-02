@@ -11,6 +11,7 @@ mail-protocol = { path = "../mail-protocol" }
 mail-storage = { path = "../mail-storage" }
 mail-security = { path = "../mail-security" }
 mail-platform = { path = "../mail-platform" }
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

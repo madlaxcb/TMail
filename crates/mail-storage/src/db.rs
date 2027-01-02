@@ -9,9 +9,10 @@ use crate::credentials::{
 use crate::crypto::SecretKey;
 use mail_core::domain::{
     AccountEndpointRecord, AccountIdentityRecord, AccountProtocol, AccountRecord,
-    AppSettingsRecord, AttachmentRecord, AuthMode, CalendarEventRecord, ComposeBodyMode,
-    ContactRecord, DraftRecord, FolderRecord, JmapEndpointRecord, MailFilterActionKind,
-    MailFilterRuleRecord, MessageRecord, NotificationOutboxRecord, OutboundQueueRecord,
+    AppSettingsRecord, AttachmentRecord, AuthMode, BulkSyncRunStatus, CalendarEventRecord,
+    ComposeBodyMode, ContactRecord, DraftRecord, FolderRecord, FolderSyncStateRecord,
+    JmapEndpointRecord, MailFilterActionKind, MailFilterRuleRecord, MessageListItem,
+    MessageListQuerySpec, MessageRecord, NotificationOutboxRecord, OutboundQueueRecord,
     OutboundSendStatus, PendingAction, PendingActionKind, PgpKeyRecord, QuarantineEntry,
     RecurrenceKind, RemoteWhitelistRule, SmimeCertRecord, SpamModelStats, SpamRuleKind,
     SpamRuleRecord, SyncCursorRecord, SyncFailureRecord, TaskFilter, TaskPriority, TaskRecord,
@@ -150,8 +151,24 @@ pub struct DeletedAccountBlobs {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeletedMessageBlobs {
     pub purged_messages: usize,
+    pub purged_message_ids: Vec<String>,
     pub raw_mail_uuids: Vec<(String, String)>,
     pub attachment_uuids: Vec<(String, String)>,
+}
+
+/// One parsed message metadata payload prepared outside the SQL write lock for micro-batch ingest.
+#[derive(Debug, Clone)]
+pub struct SyncedMessageWrite {
+    pub msg: MessageRecord,
+    pub preview_body: String,
+    pub attachments: Vec<AttachmentRecord>,
+}
+
+/// Outcome of reconciling remote `(uid, seen, flagged)` against local cached messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlagReconcileResult {
+    pub missing_uids: Vec<u32>,
+    pub flags_updated: usize,
 }
 
 fn map_sync_failure_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncFailureRecord> {
@@ -165,6 +182,12 @@ fn map_sync_failure_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncFailure
         next_retry_at_ms: row.get(6)?,
         last_error: row.get(7)?,
     })
+}
+
+fn extract_sender_domain(sender_address: &str) -> Option<String> {
+    let (_, d) = sender_address.rsplit_once('@')?;
+    let dom = d.trim().to_ascii_lowercase();
+    if dom.is_empty() { None } else { Some(dom) }
 }
 
 /// SQLCipher-encrypted database handle verifying `FTS5` and `cipher_compatibility = 4`.
@@ -218,7 +241,18 @@ impl MailDatabase {
         Self::ensure_attachment_audit_columns(&conn)?;
         Self::ensure_jmap_upload_url_column(&conn)?;
 
-        Ok(Self { conn })
+        let db = Self { conn };
+        if !db.has_app_flag("sender_domains_v1_ready").unwrap_or(false) {
+            let has_any_msg: Option<i64> = db
+                .conn
+                .query_row("SELECT 1 FROM messages LIMIT 1", [], |r| r.get(0))
+                .optional()
+                .unwrap_or(Some(1));
+            if has_any_msg.is_none() {
+                let _ = db.set_app_flag("sender_domains_v1_ready");
+            }
+        }
+        Ok(db)
     }
 
     fn ensure_attachment_audit_columns(conn: &Connection) -> Result<(), String> {
@@ -587,6 +621,15 @@ impl MailDatabase {
             )
             .map_err(|e| format!("fetch msg rowid failed: {e}"))?;
 
+        if let Some(domain) = extract_sender_domain(&msg.sender_address) {
+            tx.execute(
+                "INSERT OR IGNORE INTO account_sender_domains (account_id, domain)
+                 VALUES (?1, ?2)",
+                params![msg.account_id, domain],
+            )
+            .map_err(|e| format!("insert account_sender_domains failed: {e}"))?;
+        }
+
         let subj_tok = cjk_bigram_tokens(&msg.subject).join(" ");
         let sender_tok = cjk_bigram_tokens(&format!("{} {}", msg.sender_name, msg.sender_address)).join(" ");
         let body_tok = cjk_bigram_tokens(body_plain).join(" ");
@@ -677,6 +720,7 @@ impl MailDatabase {
                 .map_err(|e| format!("delete purge fts row failed: {e}"))?;
             tx.execute("DELETE FROM messages WHERE rowid = ?1", params![rowid])
                 .map_err(|e| format!("delete purge message failed: {e}"))?;
+            result.purged_message_ids.push(msg_id.clone());
             result.purged_messages += 1;
         }
         for fid in affected_folders {
@@ -692,6 +736,22 @@ impl MailDatabase {
         tx.commit()
             .map_err(|e| format!("commit purge_messages tx failed: {e}"))?;
         Ok(result)
+    }
+
+    /// Returns all currently live message IDs for orphan cache reconciliation.
+    pub fn list_all_message_ids(&self) -> Result<std::collections::HashSet<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM messages")
+            .map_err(|e| format!("prepare list_all_message_ids: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query list_all_message_ids: {e}"))?;
+        let mut set = std::collections::HashSet::new();
+        for row in rows {
+            set.insert(row.map_err(|e| format!("row list_all_message_ids: {e}"))?);
+        }
+        Ok(set)
     }
 
     /// Permanently empties all messages in Trash or Spam (by legacy id or `FolderKind`).
@@ -1264,6 +1324,59 @@ impl MailDatabase {
         self.search_messages(account_id, folder_id, "", limit)
     }
 
+    /// Resolves all folder IDs belonging to Unified Inbox (`kind = 'Inbox'` or `lower(id) = 'inbox'`).
+    pub fn resolve_unified_inbox_folder_ids(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id FROM folders
+                 WHERE kind = 'Inbox' OR lower(id) = 'inbox'
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| format!("prepare resolve_unified_inbox_folder_ids: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query resolve_unified_inbox_folder_ids: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("row resolve_unified_inbox_folder_ids: {e}"))?);
+        }
+        if out.is_empty() {
+            out.push("inbox".to_owned());
+        }
+        Ok(out)
+    }
+
+    fn build_kway_inbox_subquery(
+        inbox_ids: &[String],
+        limit: usize,
+        offset: usize,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let branch_cap = offset.saturating_add(limit) as i64;
+        let mut branches = Vec::with_capacity(inbox_ids.len());
+        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(inbox_ids.len() * 2 + 2);
+        for fid in inbox_ids {
+            branches.push(
+                "SELECT _rid, _dt, _id FROM (
+                     SELECT m.rowid AS _rid, m.date_epoch_ms AS _dt, m.id AS _id
+                     FROM messages m
+                     WHERE m.folder_id = ?
+                     ORDER BY m.date_epoch_ms DESC, m.id DESC
+                     LIMIT ?
+                 )",
+            );
+            values.push(fid.clone().into());
+            values.push(branch_cap.into());
+        }
+        values.push((limit as i64).into());
+        values.push((offset as i64).into());
+        let sql = format!(
+            "SELECT _rid, _dt, _id FROM ({}) ORDER BY _dt DESC, _id DESC LIMIT ? OFFSET ?",
+            branches.join(" UNION ALL ")
+        );
+        (sql, values)
+    }
+
     /// Searches encrypted metadata + contentless FTS5 body/CJK bigram index.
     /// Supports `from:`, `to:`, `has:attachment`, `before:<epoch_ms>`, `after:<epoch_ms>`.
     pub fn search_messages(
@@ -1273,21 +1386,34 @@ impl MailDatabase {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MessageRecord>, String> {
+        let capped_limit = limit.clamp(1, 500);
         let parsed = parse_search_query(query);
         let mut clauses = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        let mut unified_inbox_ids: Option<Vec<String>> = None;
+        let mut has_extra_filter = false;
 
         if let Some(a) = account_id {
             clauses.push("m.account_id = ?".to_owned());
             values.push(a.to_owned().into());
+            has_extra_filter = true;
         }
         if let Some(f) = folder_id {
             if account_id.is_none() && f.eq_ignore_ascii_case("inbox") {
-                // Unified Inbox aggregates every account's Inbox folder regardless of folder ID prefix.
-                clauses.push(
-                    "(lower(m.folder_id) = 'inbox' OR m.folder_id IN (SELECT id FROM folders WHERE kind = 'Inbox'))"
-                        .to_owned(),
-                );
+                let inbox_ids = self.resolve_unified_inbox_folder_ids()?;
+                if inbox_ids.len() == 1 {
+                    clauses.push("m.folder_id = ?".to_owned());
+                    values.push(inbox_ids[0].clone().into());
+                } else {
+                    let ph = std::iter::repeat_n("?", inbox_ids.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    clauses.push(format!("m.folder_id IN ({ph})"));
+                    for fid in &inbox_ids {
+                        values.push(fid.clone().into());
+                    }
+                }
+                unified_inbox_ids = Some(inbox_ids);
             } else {
                 clauses.push("m.folder_id = ?".to_owned());
                 values.push(f.to_owned().into());
@@ -1298,53 +1424,81 @@ impl MailDatabase {
             let pat = format!("%{from_q}%");
             values.push(pat.clone().into());
             values.push(pat.into());
+            has_extra_filter = true;
         }
         if let Some(to_q) = parsed.to {
             clauses.push("m.recipients_json LIKE ?".to_owned());
             values.push(format!("%{to_q}%").into());
+            has_extra_filter = true;
         }
         if parsed.has_attachment {
             clauses.push("m.has_attachments = 1".to_owned());
+            has_extra_filter = true;
         }
         if let Some(before_ms) = parsed.before_ms {
             clauses.push("m.date_epoch_ms < ?".to_owned());
             values.push(before_ms.into());
+            has_extra_filter = true;
         }
         if let Some(after_ms) = parsed.after_ms {
             clauses.push("m.date_epoch_ms > ?".to_owned());
             values.push(after_ms.into());
+            has_extra_filter = true;
         }
 
         let join_fts = if let Some(fts_expr) = parsed.fts_match {
             clauses.push("messages_fts MATCH ?".to_owned());
             values.push(fts_expr.into());
+            has_extra_filter = true;
             "JOIN messages_fts ON messages_fts.rowid = m.rowid"
         } else {
             ""
         };
 
-        let where_sql = if clauses.is_empty() {
-            String::new()
+        let use_kway = matches!(&unified_inbox_ids, Some(ids) if !has_extra_filter && ids.len() >= 2 && ids.len() <= 16);
+        let (sql, final_values) = if use_kway {
+            let inbox_ids = unified_inbox_ids.as_deref().unwrap_or(&[]);
+            let (kway_sql, kway_vals) = Self::build_kway_inbox_subquery(inbox_ids, capped_limit, 0);
+            (
+                format!(
+                    "SELECT {MESSAGE_SELECT_COLS}
+                     FROM ({kway_sql}) p
+                     JOIN messages m ON m.rowid = p._rid
+                     ORDER BY p._dt DESC, p._id DESC"
+                ),
+                kway_vals,
+            )
         } else {
-            format!("WHERE {}", clauses.join(" AND "))
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", clauses.join(" AND "))
+            };
+            values.push((capped_limit as i64).into());
+            (
+                format!(
+                    "SELECT {MESSAGE_SELECT_COLS}
+                     FROM (
+                         SELECT m.rowid AS _rid
+                         FROM messages m
+                         {join_fts}
+                         {where_sql}
+                         ORDER BY m.date_epoch_ms DESC, m.id DESC
+                         LIMIT ?
+                     ) p
+                     JOIN messages m ON m.rowid = p._rid
+                     ORDER BY m.date_epoch_ms DESC, m.id DESC"
+                ),
+                values,
+            )
         };
-        values.push((limit.clamp(1, 500) as i64).into());
-
-        let sql = format!(
-            "SELECT {MESSAGE_SELECT_COLS}
-             FROM messages m
-             {join_fts}
-             {where_sql}
-             ORDER BY m.date_epoch_ms DESC
-             LIMIT ?"
-        );
 
         let mut stmt = self
             .conn
             .prepare(&sql)
             .map_err(|e| format!("prepare search_messages: {e}"))?;
         let params_refs: Vec<&dyn rusqlite::ToSql> =
-            values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            final_values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         let rows = stmt
             .query_map(params_refs.as_slice(), map_message_row)
             .map_err(|e| format!("query search_messages: {e}"))?;
@@ -1372,6 +1526,35 @@ impl MailDatabase {
             )
             .map_err(|e| format!("insert outbound_ledger failed: {e}"))?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Updates an in-flight ledger entry in place (e.g. long-running bulk sync folder session).
+    pub fn update_ledger_entry(
+        &self,
+        id: i64,
+        timestamp_ms: i64,
+        reason: &str,
+        bytes_sent: u64,
+        allowed: bool,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE outbound_ledger
+                 SET timestamp_ms = ?1, reason = ?2, bytes_sent = ?3, allowed = ?4
+                 WHERE id = ?5",
+                params![timestamp_ms, reason, bytes_sent as i64, i64::from(allowed), id],
+            )
+            .map_err(|e| format!("update outbound_ledger failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Returns the exact total number of rows currently stored in `outbound_ledger`.
+    pub fn count_ledger_entries(&self) -> Result<u64, String> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM outbound_ledger", [], |row| row.get(0))
+            .map_err(|e| format!("count outbound_ledger failed: {e}"))?;
+        Ok(n.max(0) as u64)
     }
 
     pub fn recent_ledger_entries(&self, limit: usize) -> Result<Vec<OutboundLedgerEntry>, String> {
@@ -2256,6 +2439,762 @@ impl MailDatabase {
             .map_err(|e| format!("PRAGMA shrink_memory failed: {e}"))
     }
 
+    /// Opens a pre-unlocked read-only SQLCipher 4 connection for lock-free WAL concurrent
+    /// virtual-list pagination and search while background bulk sync writes run.
+    pub fn open_encrypted_readonly(path: &Path, db_key: &SecretKey) -> Result<Self, String> {
+        let conn = Connection::open(path)
+            .map_err(|e| format!("open readonly db {} failed: {e}", path.display()))?;
+        let hex_key = db_key.to_hex_zeroizing();
+        let pragma_key =
+            zeroize::Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex_key.as_str()));
+        conn.execute_batch(&pragma_key)
+            .map_err(|e| format!("apply SQLCipher readonly key failed: {e}"))?;
+        drop(pragma_key);
+        drop(hex_key);
+        conn.execute_batch(
+            "PRAGMA cipher_compatibility = 4;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;",
+        )
+        .map_err(|e| format!("configure readonly SQLCipher pragmas failed: {e}"))?;
+        let cipher_ver: Option<String> = conn
+            .query_row("PRAGMA cipher_version;", [], |row| row.get(0))
+            .optional()
+            .map_err(|e| format!("query readonly cipher_version failed: {e}"))?;
+        if cipher_ver.as_deref().unwrap_or("").is_empty() {
+            return Err("SQLCipher cipher_version is empty on readonly conn".to_owned());
+        }
+        Ok(Self { conn })
+    }
+
+    /// Non-blocking passive WAL checkpoint used periodically during bulk sync.
+    pub fn checkpoint_wal_passive(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(|e| format!("PRAGMA wal_checkpoint(PASSIVE) failed: {e}"))
+    }
+
+    pub fn get_folder_sync_state(
+        &self,
+        folder_id: &str,
+    ) -> Result<Option<FolderSyncStateRecord>, String> {
+        self.conn
+            .query_row(
+                "SELECT folder_id, account_id, uid_validity, remote_exists, synced_headers,
+                        synced_bodies, lowest_synced_uid, last_seq_hint, headers_complete,
+                        bodies_complete, status, last_error, updated_at_ms
+                 FROM folder_sync_state WHERE folder_id = ?1",
+                params![folder_id],
+                |r| {
+                    Ok(FolderSyncStateRecord {
+                        folder_id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        uid_validity: r.get::<_, i64>(2)?.max(0) as u32,
+                        remote_exists: r.get::<_, i64>(3)?.max(0) as u32,
+                        synced_headers: r.get::<_, i64>(4)?.max(0) as u32,
+                        synced_bodies: r.get::<_, i64>(5)?.max(0) as u32,
+                        lowest_synced_uid: r
+                            .get::<_, Option<i64>>(6)?
+                            .and_then(|v| u32::try_from(v).ok()),
+                        last_seq_hint: r
+                            .get::<_, Option<i64>>(7)?
+                            .and_then(|v| u32::try_from(v).ok()),
+                        headers_complete: r.get::<_, i64>(8)? != 0,
+                        bodies_complete: r.get::<_, i64>(9)? != 0,
+                        status: BulkSyncRunStatus::from_db_str(&r.get::<_, String>(10)?),
+                        last_error: r.get(11)?,
+                        updated_at_ms: r.get(12)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("get_folder_sync_state failed: {e}"))
+    }
+
+    pub fn list_folder_sync_states(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<FolderSyncStateRecord>, String> {
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(FolderSyncStateRecord {
+                folder_id: r.get(0)?,
+                account_id: r.get(1)?,
+                uid_validity: r.get::<_, i64>(2)?.max(0) as u32,
+                remote_exists: r.get::<_, i64>(3)?.max(0) as u32,
+                synced_headers: r.get::<_, i64>(4)?.max(0) as u32,
+                synced_bodies: r.get::<_, i64>(5)?.max(0) as u32,
+                lowest_synced_uid: r
+                    .get::<_, Option<i64>>(6)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                last_seq_hint: r
+                    .get::<_, Option<i64>>(7)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                headers_complete: r.get::<_, i64>(8)? != 0,
+                bodies_complete: r.get::<_, i64>(9)? != 0,
+                status: BulkSyncRunStatus::from_db_str(&r.get::<_, String>(10)?),
+                last_error: r.get(11)?,
+                updated_at_ms: r.get(12)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(aid) = account_id {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT folder_id, account_id, uid_validity, remote_exists, synced_headers,
+                            synced_bodies, lowest_synced_uid, last_seq_hint, headers_complete,
+                            bodies_complete, status, last_error, updated_at_ms
+                     FROM folder_sync_state WHERE account_id = ?1 ORDER BY folder_id ASC",
+                )
+                .map_err(|e| format!("prepare list_folder_sync_states: {e}"))?;
+            let rows = stmt
+                .query_map(params![aid], map_row)
+                .map_err(|e| format!("query list_folder_sync_states: {e}"))?;
+            for item in rows {
+                out.push(item.map_err(|e| format!("row list_folder_sync_states: {e}"))?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT folder_id, account_id, uid_validity, remote_exists, synced_headers,
+                            synced_bodies, lowest_synced_uid, last_seq_hint, headers_complete,
+                            bodies_complete, status, last_error, updated_at_ms
+                     FROM folder_sync_state ORDER BY account_id ASC, folder_id ASC",
+                )
+                .map_err(|e| format!("prepare list_folder_sync_states all: {e}"))?;
+            let rows = stmt
+                .query_map([], map_row)
+                .map_err(|e| format!("query list_folder_sync_states all: {e}"))?;
+            for item in rows {
+                out.push(item.map_err(|e| format!("row list_folder_sync_states all: {e}"))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_folder_sync_state(&self, st: &FolderSyncStateRecord) -> Result<(), String> {
+        Self::upsert_folder_sync_state_on_conn(&self.conn, st)
+    }
+
+    fn upsert_folder_sync_state_on_conn(
+        conn: &Connection,
+        st: &FolderSyncStateRecord,
+    ) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO folder_sync_state (
+                folder_id, account_id, uid_validity, remote_exists, synced_headers,
+                synced_bodies, lowest_synced_uid, last_seq_hint, headers_complete,
+                bodies_complete, status, last_error, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(folder_id) DO UPDATE SET
+                uid_validity=excluded.uid_validity,
+                remote_exists=excluded.remote_exists,
+                synced_headers=excluded.synced_headers,
+                synced_bodies=excluded.synced_bodies,
+                lowest_synced_uid=excluded.lowest_synced_uid,
+                last_seq_hint=excluded.last_seq_hint,
+                headers_complete=excluded.headers_complete,
+                bodies_complete=excluded.bodies_complete,
+                status=excluded.status,
+                last_error=excluded.last_error,
+                updated_at_ms=excluded.updated_at_ms",
+            params![
+                st.folder_id,
+                st.account_id,
+                i64::from(st.uid_validity),
+                i64::from(st.remote_exists),
+                i64::from(st.synced_headers),
+                i64::from(st.synced_bodies),
+                st.lowest_synced_uid.map(i64::from),
+                st.last_seq_hint.map(i64::from),
+                i64::from(st.headers_complete),
+                i64::from(st.bodies_complete),
+                st.status.as_str(),
+                st.last_error,
+                st.updated_at_ms,
+            ],
+        )
+        .map_err(|e| format!("upsert_folder_sync_state failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn count_folder_messages_and_bodies(&self, folder_id: &str) -> Result<(u32, u32), String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN raw_blob_uuid IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM messages WHERE folder_id = ?1",
+                params![folder_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u32,
+                        r.get::<_, i64>(1)?.max(0) as u32,
+                    ))
+                },
+            )
+            .map_err(|e| format!("count_folder_messages_and_bodies failed: {e}"))
+    }
+
+    /// Reconciles remote `(uid, seen, flagged)` against already-cached messages in a single
+    /// micro-transaction (skipping messages with un-replayed local `pending_actions` so user
+    /// mutations are never clobbered), and returns the subset of UIDs missing locally.
+    pub fn filter_missing_and_reconcile_flags(
+        &self,
+        folder_id: &str,
+        uid_flags: &[(u32, bool, bool)],
+    ) -> Result<FlagReconcileResult, String> {
+        if uid_flags.is_empty() {
+            return Ok(FlagReconcileResult::default());
+        }
+        let mut existing: HashMap<u32, (String, bool, bool)> = HashMap::new();
+        for chunk in uid_flags.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT uid, id, unread, starred FROM messages
+                 WHERE folder_id = ? AND uid IN ({placeholders})"
+            );
+            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            vals.push(folder_id.to_owned().into());
+            for &(uid, _, _) in chunk {
+                vals.push(i64::from(uid).into());
+            }
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("prepare filter_missing_and_reconcile_flags: {e}"))?;
+            let rows = stmt
+                .query_map(refs.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                })
+                .map_err(|e| format!("query filter_missing_and_reconcile_flags: {e}"))?;
+            for item in rows {
+                let (uid, id, unread, starred) =
+                    item.map_err(|e| format!("row filter_missing_and_reconcile_flags: {e}"))?;
+                existing.insert(uid, (id, unread, starred));
+            }
+        }
+
+        // Collect messages that have un-replayed local pending flag/move/delete actions.
+        let mut protected_ids = std::collections::HashSet::new();
+        if !existing.is_empty() {
+            let ids: Vec<String> = existing.values().map(|v| v.0.clone()).collect();
+            for chunk in ids.chunks(400) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT DISTINCT message_id FROM pending_actions WHERE message_id IN ({placeholders})"
+                );
+                let vals: Vec<rusqlite::types::Value> =
+                    chunk.iter().map(|s| s.clone().into()).collect();
+                let refs: Vec<&dyn rusqlite::ToSql> =
+                    vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("prepare protected pending_actions query: {e}"))?;
+                let rows = stmt
+                    .query_map(refs.as_slice(), |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("query protected pending_actions: {e}"))?;
+                for item in rows {
+                    protected_ids
+                        .insert(item.map_err(|e| format!("row protected pending_actions: {e}"))?);
+                }
+            }
+        }
+
+        let mut missing_uids = Vec::new();
+        let mut updates: Vec<(String, bool, bool)> = Vec::new();
+        for &(uid, seen, flagged) in uid_flags {
+            let Some((msg_id, cur_unread, cur_starred)) = existing.get(&uid) else {
+                missing_uids.push(uid);
+                continue;
+            };
+            if protected_ids.contains(msg_id) {
+                continue;
+            }
+            let target_unread = !seen;
+            if *cur_unread != target_unread || *cur_starred != flagged {
+                updates.push((msg_id.clone(), target_unread, flagged));
+            }
+        }
+
+        let flags_updated = updates.len();
+        if !updates.is_empty() {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("begin reconcile_flags tx failed: {e}"))?;
+            for (msg_id, unread, starred) in &updates {
+                tx.execute(
+                    "UPDATE messages SET unread = ?2, starred = ?3 WHERE id = ?1",
+                    params![msg_id, i64::from(*unread), i64::from(*starred)],
+                )
+                .map_err(|e| format!("update reconciled flags failed: {e}"))?;
+            }
+            tx.execute(
+                "UPDATE folders
+                 SET unread_count = COALESCE((SELECT SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END) FROM messages WHERE folder_id = ?1), 0),
+                     total_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1)
+                 WHERE id = ?1",
+                params![folder_id],
+            )
+            .map_err(|e| format!("recompute folder counts after flag reconcile: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("commit reconcile_flags tx failed: {e}"))?;
+        }
+        Ok(FlagReconcileResult {
+            missing_uids,
+            flags_updated,
+        })
+    }
+
+    /// Commits a micro-batch of synced message headers, FTS5 entries, attachment metadata,
+    /// folder counts, and optional `folder_sync_state` checkpoint in ONE SQLCipher transaction.
+    /// Historical backfill passes `emit_notifications = false` to avoid unread popup storms.
+    pub fn ingest_synced_metadata_batch(
+        &self,
+        folder_id: &str,
+        batch: &[SyncedMessageWrite],
+        sync_state: Option<&FolderSyncStateRecord>,
+        emit_notifications: bool,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin ingest_synced_metadata_batch tx: {e}"))?;
+        let mut count = 0usize;
+        for item in batch {
+            Self::upsert_message_on_tx(&tx, &item.msg, &item.preview_body)?;
+            for att in &item.attachments {
+                tx.execute(
+                    "INSERT INTO attachments (
+                        id, message_id, part_id, filename, mime_type, size_bytes,
+                        has_bidi_override, scan_state, blob_uuid, sha256_hex, quarantined
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(id) DO NOTHING",
+                    params![
+                        att.id,
+                        att.message_id,
+                        att.part_id,
+                        att.filename,
+                        att.mime_type,
+                        att.size_bytes as i64,
+                        i64::from(att.has_bidi_override),
+                        scan_state_str(att.scan_state),
+                        att.blob_uuid,
+                        att.sha256_hex,
+                        i64::from(att.quarantined),
+                    ],
+                )
+                .map_err(|e| format!("batch insert attachment failed: {e}"))?;
+            }
+            if emit_notifications && item.msg.unread {
+                let _ = tx.execute(
+                    "INSERT OR IGNORE INTO notification_outbox (id, account_id, message_id, dispatched, created_at_ms)
+                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![
+                        format!("notif-{}", item.msg.id),
+                        item.msg.account_id,
+                        item.msg.id,
+                        now_ms
+                    ],
+                );
+            }
+            count += 1;
+        }
+        if count > 0 {
+            tx.execute(
+                "UPDATE folders
+                 SET unread_count = COALESCE((SELECT SUM(CASE WHEN unread != 0 THEN 1 ELSE 0 END) FROM messages WHERE folder_id = ?1), 0),
+                     total_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1)
+                 WHERE id = ?1",
+                params![folder_id],
+            )
+            .map_err(|e| format!("batch recompute folder counts failed: {e}"))?;
+        }
+        if let Some(st) = sync_state {
+            Self::upsert_folder_sync_state_on_conn(&tx, st)?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit ingest_synced_metadata_batch tx: {e}"))?;
+        Ok(count)
+    }
+
+    /// Selects a small batch of messages lacking a locally archived raw EML blob,
+    /// supporting keyset pagination `before_cursor = Some((date_epoch_ms, uid))` so
+    /// permanently unfetchable/expunged/oversized UIDs are skipped instead of looping forever.
+    pub fn next_missing_body_batch(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        min_date_ms: Option<i64>,
+        before_cursor: Option<(i64, u32)>,
+        limit: usize,
+    ) -> Result<Vec<(String, u32, i64)>, String> {
+        let cap = limit.clamp(1, 50) as i64;
+        let mut sql = String::from(
+            "SELECT id, uid, date_epoch_ms FROM messages
+             WHERE account_id = ?1 AND folder_id = ?2
+               AND raw_blob_uuid IS NULL AND uid IS NOT NULL",
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            account_id.to_owned().into(),
+            folder_id.to_owned().into(),
+        ];
+        if let Some(min_ms) = min_date_ms {
+            sql.push_str(&format!(" AND date_epoch_ms >= ?{}", values.len() + 1));
+            values.push(min_ms.into());
+        }
+        if let Some((cur_date, cur_uid)) = before_cursor {
+            let p_date = values.len() + 1;
+            let p_uid = values.len() + 2;
+            sql.push_str(&format!(
+                " AND (date_epoch_ms < ?{p_date} OR (date_epoch_ms = ?{p_date} AND uid < ?{p_uid}))"
+            ));
+            values.push(cur_date.into());
+            values.push(i64::from(cur_uid).into());
+        }
+        let p_lim = values.len() + 1;
+        sql.push_str(&format!(" ORDER BY date_epoch_ms DESC, uid DESC LIMIT ?{p_lim}"));
+        values.push(cap.into());
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare next_missing_body_batch: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| format!("query next_missing_body_batch: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("row next_missing_body_batch: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    fn build_message_list_where(
+        &self,
+        spec: &MessageListQuerySpec,
+    ) -> Result<(String, String, Vec<rusqlite::types::Value>, Option<Vec<String>>, bool), String> {
+        let parsed = parse_search_query(&spec.search_query);
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        let mut unified_inbox_ids: Option<Vec<String>> = None;
+        let mut has_extra_filter = false;
+
+        if let Some(ref a) = spec.account_id {
+            clauses.push("m.account_id = ?".to_owned());
+            values.push(a.clone().into());
+            has_extra_filter = true;
+        }
+        if let Some(ref f) = spec.folder_id {
+            if spec.account_id.is_none() && f.eq_ignore_ascii_case("inbox") {
+                let inbox_ids = self.resolve_unified_inbox_folder_ids()?;
+                if inbox_ids.len() == 1 {
+                    clauses.push("m.folder_id = ?".to_owned());
+                    values.push(inbox_ids[0].clone().into());
+                } else {
+                    let ph = std::iter::repeat_n("?", inbox_ids.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    clauses.push(format!("m.folder_id IN ({ph})"));
+                    for fid in &inbox_ids {
+                        values.push(fid.clone().into());
+                    }
+                }
+                unified_inbox_ids = Some(inbox_ids);
+            } else {
+                clauses.push("m.folder_id = ?".to_owned());
+                values.push(f.clone().into());
+            }
+        }
+        if spec.filter_unread {
+            clauses.push("m.unread != 0".to_owned());
+            has_extra_filter = true;
+        }
+        if spec.filter_starred {
+            clauses.push("m.starred != 0".to_owned());
+            has_extra_filter = true;
+        }
+        if spec.filter_attachments {
+            clauses.push("m.has_attachments != 0".to_owned());
+            has_extra_filter = true;
+        }
+        if spec.filter_security {
+            clauses.push(
+                "(m.phishing_warning != 0 OR m.scan_state IN ('Malicious','Suspicious','Unscanned'))"
+                    .to_owned(),
+            );
+            has_extra_filter = true;
+        }
+        if let Some(ref tag) = spec.active_tag {
+            clauses.push("m.tags_json LIKE ?".to_owned());
+            values.push(format!("%\"{tag}\"%").into());
+            has_extra_filter = true;
+        }
+        if !spec.sender_domains.is_empty() {
+            let mut dom_ors = Vec::with_capacity(spec.sender_domains.len());
+            for dom in &spec.sender_domains {
+                dom_ors.push("lower(m.sender_address) LIKE ?".to_owned());
+                values.push(format!("%@{}", dom.to_ascii_lowercase()).into());
+            }
+            clauses.push(format!("({})", dom_ors.join(" OR ")));
+            has_extra_filter = true;
+        }
+        if let Some(ref uids) = spec.server_uid_filter {
+            if uids.is_empty() {
+                clauses.push("0 = 1".to_owned());
+            } else {
+                let capped: Vec<u32> = uids.iter().copied().take(500).collect();
+                let ph = std::iter::repeat_n("?", capped.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                clauses.push(format!("m.uid IN ({ph})"));
+                for u in capped {
+                    values.push(i64::from(u).into());
+                }
+            }
+            has_extra_filter = true;
+        }
+        if let Some(from_q) = parsed.from {
+            clauses.push("(m.sender_address LIKE ? OR m.sender_name LIKE ?)".to_owned());
+            let pat = format!("%{from_q}%");
+            values.push(pat.clone().into());
+            values.push(pat.into());
+            has_extra_filter = true;
+        }
+        if let Some(to_q) = parsed.to {
+            clauses.push("m.recipients_json LIKE ?".to_owned());
+            values.push(format!("%{to_q}%").into());
+            has_extra_filter = true;
+        }
+        if parsed.has_attachment {
+            clauses.push("m.has_attachments != 0".to_owned());
+            has_extra_filter = true;
+        }
+        if let Some(before_ms) = parsed.before_ms {
+            clauses.push("m.date_epoch_ms < ?".to_owned());
+            values.push(before_ms.into());
+            has_extra_filter = true;
+        }
+        if let Some(after_ms) = parsed.after_ms {
+            clauses.push("m.date_epoch_ms > ?".to_owned());
+            values.push(after_ms.into());
+            has_extra_filter = true;
+        }
+
+        let join_fts = if let Some(fts_expr) = parsed.fts_match {
+            clauses.push("messages_fts MATCH ?".to_owned());
+            values.push(fts_expr.into());
+            has_extra_filter = true;
+            "JOIN messages_fts ON messages_fts.rowid = m.rowid"
+        } else {
+            ""
+        };
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        Ok((
+            join_fts.to_owned(),
+            where_sql,
+            values,
+            unified_inbox_ids,
+            has_extra_filter,
+        ))
+    }
+
+    /// Returns exact matching row count for `uniform_list` virtual scrollbar sizing (no 5,000 cap).
+    pub fn count_messages_filtered(&self, spec: &MessageListQuerySpec) -> Result<usize, String> {
+        let (join_fts, where_sql, values, _, _) = self.build_message_list_where(spec)?;
+        let sql = if spec.group_by_thread {
+            format!("SELECT COUNT(DISTINCT m.thread_id) FROM messages m {join_fts} {where_sql}")
+        } else {
+            format!("SELECT COUNT(*) FROM messages m {join_fts} {where_sql}")
+        };
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let count: i64 = self
+            .conn
+            .query_row(&sql, refs.as_slice(), |r| r.get(0))
+            .map_err(|e| format!("count_messages_filtered failed: {e}"))?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Fetches one lightweight page of rows using a deferred join on `rowid` so even deep
+    /// offsets (`OFFSET 200,000`) scan only compact covering index entries.
+    /// Multi-account Unified Inbox uses a K-way Top-N `UNION ALL` index merge to avoid
+    /// sorting all inbox rows in a temporary B-Tree.
+    pub fn fetch_message_page(
+        &self,
+        spec: &MessageListQuerySpec,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageListItem>, String> {
+        let page_cap = limit.clamp(1, 512);
+        let (join_fts, where_sql, mut values, unified_inbox_ids, has_extra_filter) =
+            self.build_message_list_where(spec)?;
+
+        let (sql, final_values) = if spec.group_by_thread {
+            values.push((page_cap as i64).into());
+            values.push((offset as i64).into());
+            (
+                format!(
+                    "SELECT m.id, m.account_id, m.folder_id, m.uid, m.thread_id, p.cnt,
+                            m.subject, m.sender_name, m.sender_address, m.date_epoch_ms,
+                            m.time_label, m.date_group, m.preview, m.tags_json,
+                            m.unread, m.starred, m.has_attachments, m.phishing_warning,
+                            (m.raw_blob_uuid IS NOT NULL)
+                     FROM (
+                         SELECT MAX(m.rowid) AS _rid, MAX(m.date_epoch_ms) AS _dt, COUNT(*) AS cnt
+                         FROM messages m
+                         {join_fts}
+                         {where_sql}
+                         GROUP BY m.thread_id
+                         ORDER BY _dt DESC, _rid DESC
+                         LIMIT ? OFFSET ?
+                     ) p
+                     JOIN messages m ON m.rowid = p._rid
+                     ORDER BY p._dt DESC, p._rid DESC"
+                ),
+                values,
+            )
+        } else if matches!(&unified_inbox_ids, Some(ids) if !has_extra_filter && join_fts.is_empty() && ids.len() >= 2 && ids.len() <= 16 && offset.saturating_add(page_cap) <= 2_048) {
+            let inbox_ids = unified_inbox_ids.as_deref().unwrap_or(&[]);
+            let (kway_sql, kway_vals) =
+                Self::build_kway_inbox_subquery(inbox_ids, page_cap, offset);
+            (
+                format!(
+                    "SELECT m.id, m.account_id, m.folder_id, m.uid, m.thread_id, 1,
+                            m.subject, m.sender_name, m.sender_address, m.date_epoch_ms,
+                            m.time_label, m.date_group, m.preview, m.tags_json,
+                            m.unread, m.starred, m.has_attachments, m.phishing_warning,
+                            (m.raw_blob_uuid IS NOT NULL)
+                     FROM ({kway_sql}) p
+                     JOIN messages m ON m.rowid = p._rid
+                     ORDER BY p._dt DESC, p._id DESC"
+                ),
+                kway_vals,
+            )
+        } else {
+            values.push((page_cap as i64).into());
+            values.push((offset as i64).into());
+            (
+                format!(
+                    "SELECT m.id, m.account_id, m.folder_id, m.uid, m.thread_id, 1,
+                            m.subject, m.sender_name, m.sender_address, m.date_epoch_ms,
+                            m.time_label, m.date_group, m.preview, m.tags_json,
+                            m.unread, m.starred, m.has_attachments, m.phishing_warning,
+                            (m.raw_blob_uuid IS NOT NULL)
+                     FROM (
+                         SELECT m.rowid AS _rid
+                         FROM messages m
+                         {join_fts}
+                         {where_sql}
+                         ORDER BY m.date_epoch_ms DESC, m.id DESC
+                         LIMIT ? OFFSET ?
+                     ) p
+                     JOIN messages m ON m.rowid = p._rid
+                     ORDER BY m.date_epoch_ms DESC, m.id DESC"
+                ),
+                values,
+            )
+        };
+
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            final_values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare fetch_message_page: {e}"))?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |r| {
+                Ok(MessageListItem {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    uid: r.get::<_, Option<i64>>(3)?.and_then(|v| u32::try_from(v).ok()),
+                    thread_id: r.get(4)?,
+                    thread_count: r.get::<_, i64>(5)?.max(1) as u32,
+                    subject: r.get(6)?,
+                    sender_name: r.get(7)?,
+                    sender_address: r.get(8)?,
+                    date_epoch_ms: r.get(9)?,
+                    time_label: r.get(10)?,
+                    date_group: r.get(11)?,
+                    preview: r.get(12)?,
+                    tags_json: r.get(13)?,
+                    unread: r.get::<_, i64>(14)? != 0,
+                    starred: r.get::<_, i64>(15)? != 0,
+                    has_attachments: r.get::<_, i64>(16)? != 0,
+                    phishing_warning: r.get::<_, i64>(17)? != 0,
+                    has_raw_blob: r.get::<_, i64>(18)? != 0,
+                })
+            })
+            .map_err(|e| format!("query fetch_message_page: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("row fetch_message_page: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Returns only message IDs across `[start, end_inclusive]` for cross-page Shift+Click selection.
+    pub fn list_message_ids_in_range(
+        &self,
+        spec: &MessageListQuerySpec,
+        start: usize,
+        end_inclusive: usize,
+    ) -> Result<Vec<String>, String> {
+        let (lo, hi) = if start <= end_inclusive {
+            (start, end_inclusive)
+        } else {
+            (end_inclusive, start)
+        };
+        let len = hi.saturating_sub(lo).saturating_add(1).min(5_000);
+        let (join_fts, where_sql, mut values, _, _) = self.build_message_list_where(spec)?;
+        values.push((len as i64).into());
+        values.push((lo as i64).into());
+        let sql = format!(
+            "SELECT m.id FROM messages m {join_fts} {where_sql}
+             ORDER BY m.date_epoch_ms DESC, m.id DESC
+             LIMIT ? OFFSET ?"
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare list_message_ids_in_range: {e}"))?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query list_message_ids_in_range: {e}"))?;
+        let mut out = Vec::with_capacity(len);
+        for item in rows {
+            out.push(item.map_err(|e| format!("row list_message_ids_in_range: {e}"))?);
+        }
+        Ok(out)
+    }
+
     /// Flushes all WAL frames into the main encrypted SQLCipher database and truncates
     /// the `-wal` file so a direct file copy produces a transactionally consistent snapshot.
     pub fn checkpoint_wal_truncate(&self) -> Result<(), String> {
@@ -2576,11 +3515,95 @@ impl MailDatabase {
         Ok(tags)
     }
 
+    /// Reads cached distinct sender domains for `account_id` from `account_sender_domains` (O(D), sub-ms).
+    pub fn list_known_contact_domains_cached(
+        &self,
+        account_id: &str,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        let mut out = std::collections::HashSet::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT domain FROM account_sender_domains WHERE account_id = ?1")
+            .map_err(|e| format!("prepare cached sender domains: {e}"))?;
+        let mut rows = stmt
+            .query(params![account_id])
+            .map_err(|e| format!("query cached sender domains: {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("next cached sender domain: {e}"))?
+        {
+            let dom: String = row.get(0).map_err(|e| format!("read cached domain: {e}"))?;
+            if !dom.is_empty() {
+                out.insert(dom);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Streams all `(account_id, domain)` pairs from `messages` for one-time background backfill.
+    pub fn scan_all_sender_domains(&self) -> Result<Vec<(String, String)>, String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT account_id, sender_address FROM messages")
+            .map_err(|e| format!("prepare scan_all_sender_domains: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("query scan_all_sender_domains: {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("next scan_all_sender_domains: {e}"))?
+        {
+            let aid: String = row.get(0).map_err(|e| format!("read account_id: {e}"))?;
+            let addr: String = row.get(1).map_err(|e| format!("read sender_address: {e}"))?;
+            if let Some(dom) = extract_sender_domain(&addr) {
+                seen.insert((aid, dom));
+            }
+        }
+        Ok(seen.into_iter().collect())
+    }
+
+    /// Commits backfilled sender domains in one short transaction and sets `sender_domains_v1_ready`.
+    pub fn apply_backfilled_sender_domains(
+        &self,
+        pairs: &[(String, String)],
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin sender_domains backfill tx: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO account_sender_domains (account_id, domain)
+                     VALUES (?1, ?2)",
+                )
+                .map_err(|e| format!("prepare sender_domains backfill insert: {e}"))?;
+            for (aid, dom) in pairs {
+                stmt.execute(params![aid, dom])
+                    .map_err(|e| format!("exec sender_domains backfill insert: {e}"))?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at_ms)
+             VALUES ('sender_domains_v1_ready', '1', 0)",
+            [],
+        )
+        .map_err(|e| format!("mark sender_domains_v1_ready: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit sender_domains backfill tx: {e}"))?;
+        Ok(())
+    }
+
     /// Collects lowercased known domains for `account_id` to highlight new external recipients.
+    /// Uses `account_sender_domains` when backfilled; falls back to legacy scan on un-migrated DBs.
     pub fn list_known_contact_domains(
         &self,
         account_id: &str,
     ) -> Result<std::collections::HashSet<String>, String> {
+        if self.has_app_flag("sender_domains_v1_ready").unwrap_or(false) {
+            return self.list_known_contact_domains_cached(account_id);
+        }
         let mut out = std::collections::HashSet::new();
         let mut stmt = self
             .conn
@@ -2594,11 +3617,8 @@ impl MailDatabase {
             .map_err(|e| format!("next known sender domain: {e}"))?
         {
             let addr: String = row.get(0).map_err(|e| format!("read addr: {e}"))?;
-            if let Some((_, d)) = addr.rsplit_once('@') {
-                let dom = d.trim().to_ascii_lowercase();
-                if !dom.is_empty() {
-                    out.insert(dom);
-                }
+            if let Some(dom) = extract_sender_domain(&addr) {
+                out.insert(dom);
             }
         }
         Ok(out)
@@ -3929,6 +4949,7 @@ fn egress_cat_str(c: EgressCategory) -> &'static str {
         EgressCategory::ManualDkimDns => "ManualDkimDns",
         EgressCategory::ManualUpdateCheck => "ManualUpdateCheck",
         EgressCategory::CloudBackup => "CloudBackup",
+        EgressCategory::DnsAndProxy => "DnsAndProxy",
     }
 }
 
@@ -3939,6 +4960,7 @@ fn parse_egress_cat(s: &str) -> EgressCategory {
         "ManualDkimDns" => EgressCategory::ManualDkimDns,
         "ManualUpdateCheck" => EgressCategory::ManualUpdateCheck,
         "CloudBackup" => EgressCategory::CloudBackup,
+        "DnsAndProxy" => EgressCategory::DnsAndProxy,
         _ => EgressCategory::MailTransport,
     }
 }
@@ -5450,6 +6472,268 @@ mod tests {
         assert!(db.delete_contact("c-1").unwrap());
         assert!(db.delete_calendar_event("ev-1").unwrap());
         assert!(db.delete_task("t-1").unwrap());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_sync_and_virtual_page_indexes_flags_and_concurrent_readonly() {
+        let dir = std::env::temp_dir().join(format!("tmail-bulk-db-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("tmail.db");
+        let key = SecretKey::random().unwrap();
+        let db = MailDatabase::open_encrypted(&db_path, &key).unwrap();
+        let ro = MailDatabase::open_encrypted_readonly(&db_path, &key).unwrap();
+
+        db.upsert_account(&AccountRecord {
+            id: "a1".to_owned(),
+            label: "Test".to_owned(),
+            email: "t@example.invalid".to_owned(),
+            provider_id: "custom".to_owned(),
+            color_index: 0,
+            sent_policy_override: None,
+            sync_state: AccountSyncState::Synced,
+            created_at_ms: 100,
+        })
+        .unwrap();
+        db.upsert_folder(&FolderRecord {
+            id: "a1:inbox".to_owned(),
+            account_id: "a1".to_owned(),
+            remote_name: "INBOX".to_owned(),
+            label: "Inbox".to_owned(),
+            kind: FolderKind::Inbox,
+            uid_validity: 1,
+            uid_next: 500,
+            highest_modseq: 0,
+            unread_count: 0,
+            total_count: 0,
+        })
+        .unwrap();
+
+        let make_write = |uid: u32, unread: bool, starred: bool| SyncedMessageWrite {
+            msg: MessageRecord {
+                id: format!("a1:inbox-uid-{uid}"),
+                account_id: "a1".to_owned(),
+                folder_id: "a1:inbox".to_owned(),
+                uid: Some(uid),
+                gm_msgid: None,
+                gm_thrid: None,
+                message_id: Some(format!("<m-{uid}@example.invalid>")),
+                in_reply_to: None,
+                references_header: None,
+                thread_id: format!("thr-{}", uid % 50),
+                subject: format!("Subject {uid}"),
+                sender_name: "Alice".to_owned(),
+                sender_address: "alice@example.invalid".to_owned(),
+                recipients_json: "[]".to_owned(),
+                date_epoch_ms: 1_000_000 + i64::from(uid) * 1000,
+                time_label: "Synced".to_owned(),
+                date_group: "Mailbox".to_owned(),
+                preview: format!("Preview {uid}"),
+                tags_json: "[]".to_owned(),
+                spf_pass: false,
+                dkim_pass: false,
+                dmarc_pass: false,
+                unread,
+                starred,
+                has_attachments: false,
+                phishing_warning: false,
+                scan_state: None,
+                mime_plan_version: 1,
+                mime_plan_json: None,
+                raw_blob_uuid: None,
+                reparse_version: 1,
+            },
+            preview_body: format!("Preview {uid}"),
+            attachments: Vec::new(),
+        };
+
+        // Batch ingest 200 messages (100 read, 100 unread) silently (0 notifications).
+        let batch: Vec<SyncedMessageWrite> = (1..=200u32)
+            .map(|u| make_write(u, u % 2 == 1, u % 10 == 0))
+            .collect();
+        let st = FolderSyncStateRecord {
+            folder_id: "a1:inbox".to_owned(),
+            account_id: "a1".to_owned(),
+            uid_validity: 1,
+            remote_exists: 200,
+            synced_headers: 200,
+            synced_bodies: 0,
+            lowest_synced_uid: Some(1),
+            last_seq_hint: Some(1),
+            headers_complete: true,
+            bodies_complete: false,
+            status: BulkSyncRunStatus::Completed,
+            last_error: None,
+            updated_at_ms: 999,
+        };
+        let n = db
+            .ingest_synced_metadata_batch("a1:inbox", &batch, Some(&st), false, 999)
+            .unwrap();
+        assert_eq!(n, 200);
+        assert!(db.list_pending_notifications().unwrap().is_empty(), "historical ingest must emit 0 notifications");
+
+        // Reconcile remote flags: UID 1 became read remotely, UID 3 has pending local action so stays protected!
+        db.enqueue_pending_action(&PendingAction {
+            id: "pa-protect-3".to_owned(),
+            account_id: "a1".to_owned(),
+            message_id: "a1:inbox-uid-3".to_owned(),
+            kind: PendingActionKind::MarkUnread,
+            payload_json: "{}".to_owned(),
+            idempotency_key: "idem-pa-protect-3".to_owned(),
+            attempts: 0,
+            created_at_ms: 1000,
+        })
+        .unwrap();
+        let rec = db
+            .filter_missing_and_reconcile_flags(
+                "a1:inbox",
+                &[(1, true, true), (3, true, false), (201, false, false)],
+            )
+            .unwrap();
+        assert_eq!(rec.missing_uids, vec![201]);
+        assert_eq!(rec.flags_updated, 1);
+        let m1 = db.get_message_by_id("a1:inbox-uid-1").unwrap().unwrap();
+        assert!(!m1.unread && m1.starred, "UID 1 must mirror remote read+starred");
+        let m3 = db.get_message_by_id("a1:inbox-uid-3").unwrap().unwrap();
+        assert!(m3.unread, "UID 3 with pending local action must not be clobbered");
+
+        // Read-only connection verifies exact count, deferred-join paging, and threaded mode.
+        let spec = MessageListQuerySpec {
+            account_id: Some("a1".to_owned()),
+            folder_id: Some("a1:inbox".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(ro.count_messages_filtered(&spec).unwrap(), 200);
+        let p0 = ro.fetch_message_page(&spec, 0, 50).unwrap();
+        assert_eq!(p0.len(), 50);
+        assert_eq!(p0[0].uid, Some(200));
+        let p_last = ro.fetch_message_page(&spec, 150, 50).unwrap();
+        assert_eq!(p_last.last().unwrap().uid, Some(1));
+        assert!(ro.fetch_message_page(&spec, 0, 50).is_ok());
+
+        let mut thr_spec = spec.clone();
+        thr_spec.group_by_thread = true;
+        assert_eq!(ro.count_messages_filtered(&thr_spec).unwrap(), 50);
+        let thr_page = ro.fetch_message_page(&thr_spec, 0, 20).unwrap();
+        assert_eq!(thr_page.len(), 20);
+        assert_eq!(thr_page[0].thread_count, 4);
+
+        // Verify EXPLAIN QUERY PLAN uses index (no full SCAN messages).
+        let plan: String = ro
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT rowid FROM messages WHERE folder_id = 'a1:inbox' ORDER BY date_epoch_ms DESC, id DESC LIMIT 50 OFFSET 100",
+                [],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("USING INDEX") || plan.contains("USING COVERING INDEX"),
+            "expected indexed query plan, got: {plan}"
+        );
+        assert!(ro.get_folder_sync_state("a1:inbox").unwrap().unwrap().headers_complete);
+        let ids = ro.list_message_ids_in_range(&spec, 0, 4).unwrap();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(ids[0], "a1:inbox-uid-200");
+
+        drop(ro);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_inbox_kway_union_and_sender_domains_cache_match_baseline() {
+        let dir = std::env::temp_dir().join(format!("tmail-kway-domains-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("tmail.db");
+        let db_key = SecretKey::from_bytes([0x66u8; 32]);
+        let db = MailDatabase::open_encrypted(&db_path, &db_key).unwrap();
+        let ro = MailDatabase::open_encrypted_readonly(&db_path, &db_key).unwrap();
+
+        for (aid, fid) in [("a1", "a1:INBOX"), ("a2", "a2:INBOX")] {
+            db.upsert_account(&AccountRecord {
+                id: aid.to_owned(),
+                email: format!("{aid}@example.invalid"),
+                label: aid.to_owned(),
+                provider_id: "custom".to_owned(),
+                color_index: 0,
+                sent_policy_override: None,
+                sync_state: AccountSyncState::Synced,
+                created_at_ms: 1,
+            })
+            .unwrap();
+            db.upsert_folder(&FolderRecord {
+                id: fid.to_owned(),
+                account_id: aid.to_owned(),
+                remote_name: "INBOX".to_owned(),
+                label: "Inbox".to_owned(),
+                kind: FolderKind::Inbox,
+                uid_validity: 1,
+                uid_next: 100,
+                highest_modseq: 1,
+                unread_count: 0,
+                total_count: 0,
+            })
+            .unwrap();
+        }
+        for i in 0..40u32 {
+            let (aid, fid, dom) = if i % 2 == 0 {
+                ("a1", "a1:INBOX", format!("Alpha{}.Example", i % 5))
+            } else {
+                ("a2", "a2:INBOX", format!("Beta{}.Example", i % 4))
+            };
+            let ts = 1_700_000_000_000 + ((i / 2) as i64) * 1_000;
+            let mut m = sample_msg(&format!("{aid}-m-{i:03}"), &format!("Subj {i}"), "Preview");
+            m.account_id = aid.to_owned();
+            m.folder_id = fid.to_owned();
+            m.uid = Some(i + 1);
+            m.sender_address = format!("user@{dom}");
+            m.date_epoch_ms = ts;
+            db.upsert_message(&m, "body").unwrap();
+        }
+
+        let spec = MessageListQuerySpec {
+            account_id: None,
+            folder_id: Some("inbox".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(ro.count_messages_filtered(&spec).unwrap(), 40);
+        let p0 = ro.fetch_message_page(&spec, 0, 15).unwrap();
+        let p1 = ro.fetch_message_page(&spec, 15, 15).unwrap();
+        let p2 = ro.fetch_message_page(&spec, 30, 15).unwrap();
+        assert_eq!(p0.len() + p1.len() + p2.len(), 40);
+        let paged_ids: Vec<String> = p0.into_iter().chain(p1).chain(p2).map(|m| m.id).collect();
+        let search_ids: Vec<String> = ro
+            .search_messages(None, Some("inbox"), "", 40)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(paged_ids, search_ids, "K-way page union must match search_messages identically");
+        assert_eq!(paged_ids[0], "a2-m-039");
+        assert_eq!(paged_ids[1], "a1-m-038");
+
+        assert_eq!(ro.list_known_contact_domains_cached("a1").unwrap().len(), 5);
+        assert_eq!(ro.list_known_contact_domains("a2").unwrap().len(), 2);
+        assert!(ro.list_known_contact_domains_cached("a1").unwrap().contains("alpha0.example"));
+
+        db.conn
+            .execute_batch(
+                "DELETE FROM account_sender_domains;
+                 DELETE FROM app_settings WHERE key = 'sender_domains_v1_ready';",
+            )
+            .unwrap();
+        assert!(ro.list_known_contact_domains_cached("a1").unwrap().is_empty());
+        let scanned = ro.scan_all_sender_domains().unwrap();
+        assert_eq!(scanned.len(), 7);
+        db.apply_backfilled_sender_domains(&scanned).unwrap();
+        assert!(ro.has_app_flag("sender_domains_v1_ready").unwrap());
+        assert_eq!(ro.list_known_contact_domains_cached("a1").unwrap().len(), 5);
+
+        let _ = db.delete_account_cascade("a2").unwrap();
+        assert!(ro.list_known_contact_domains_cached("a2").unwrap().is_empty());
+        assert_eq!(ro.count_messages_filtered(&spec).unwrap(), 20);
+
+        drop(ro);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

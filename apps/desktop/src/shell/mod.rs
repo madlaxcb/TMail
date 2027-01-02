@@ -11,6 +11,7 @@ mod sidebar;
 mod title_bar;
 mod v25_settings;
 mod v29_backup_storage;
+mod virtual_mailbox;
 
 use crate::account_wizard::{AccountWizardState, WizardInputHandles};
 use crate::command_palette::CommandPaletteState;
@@ -22,13 +23,14 @@ use crate::worker_client::{WorkerPdfPreviewResult, WorkerRenderResult, WorkerSup
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowAppearance, div, prelude::FluentBuilder as _, px,
+    Subscription, UniformListScrollHandle, Window, WindowAppearance, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
-use mail_app_host::storage_bridge::LocalMailVault;
+use mail_app_host::storage_bridge::{BulkSyncLiveSnapshot, LocalMailVault};
 use mail_core::domain::{
     AccountIdentityRecord, AccountRecord, AppSettingsRecord, AuthMode, DraftRecord, FolderRecord,
     MailFilterActionKind, MailFilterRuleRecord, MessageRecord, PgpKeyRecord, QuarantineEntry,
@@ -174,6 +176,7 @@ pub(crate) struct RenderCacheKey {
     pub viewport_width_px: u32,
     pub scale_factor_milli: u32,
     pub dark_mode_adapt: bool,
+    pub remote_images_fingerprint: u64,
 }
 
 pub(crate) const MAX_RENDER_CACHE_ENTRIES: usize = 24;
@@ -293,12 +296,15 @@ pub struct TmailShell {
     pub(crate) messages: Vec<MessageRecord>,
     pub(crate) active_attachments: Vec<AttachmentMeta>,
     pub(crate) ledger_entries: Vec<OutboundLedgerEntry>,
+    pub(crate) ledger_total_count: u64,
+    pub(crate) ledger_popover_scroll: ScrollHandle,
     pub(crate) selected_msg_id: String,
     pub(crate) density: MessageDensity,
     pub(crate) filter: QuickFilter,
     pub(crate) prefer_plain_text: bool,
     pub(crate) allow_remote_for_current: bool,
     pub(crate) resolved_remote_images: HashMap<String, String>,
+    pub(crate) cached_remote_image_urls: HashSet<String>,
     pub(crate) remote_failed_reasons: HashMap<String, String>,
     pub(crate) auto_remote_attempted_msg_id: Option<String>,
     pub(crate) show_whitelist_popover: bool,
@@ -339,6 +345,10 @@ pub struct TmailShell {
     pub(crate) selected_msg_ids: HashSet<String>,
     pub(crate) selection_anchor_id: Option<String>,
     pub(crate) list_scroll_handle: VirtualListScrollHandle,
+    pub(crate) ulist_scroll_handle: UniformListScrollHandle,
+    pub(crate) vlist: virtual_mailbox::VirtualMailboxState,
+    pub(crate) bulk_sync_snap: BulkSyncLiveSnapshot,
+    pub(crate) bulk_sync_watcher_started: bool,
     pub(crate) sidebar_scroll_handle: ScrollHandle,
     pub(crate) reader_scroll_handle: ScrollHandle,
     pub(crate) settings_scroll_handle: ScrollHandle,
@@ -436,6 +446,8 @@ pub struct TmailShell {
     pub(crate) import_in_flight: bool,
     pub(crate) import_note: Option<(BadgeTone, String)>,
     pub(crate) storage_stats: mail_app_host::storage_bridge::BlobStorageStats,
+    pub(crate) settings_storage_loaded: bool,
+    pub(crate) settings_storage_loading: bool,
     pub(crate) storage_migrating: bool,
     pub(crate) storage_migrate_pause: Arc<AtomicBool>,
     pub(crate) storage_gc_busy: bool,
@@ -459,39 +471,33 @@ impl TmailShell {
         settings.sidebar_width_px = clamp_sidebar_width_px(settings.sidebar_width_px);
         settings.list_width_px = clamp_list_width_px(settings.list_width_px);
 
-        let saved_drafts = vault.list_drafts(None).unwrap_or_default();
+        // Instant startup critical path: read only lightweight metadata needed for frame 0.
+        // Secondary tables, sender-domain backfill, AV/sandbox probes, Thunderbird discovery,
+        // and the initial message page hydrate asynchronously right after the window opens.
+        let saved_drafts = Vec::new();
         let accounts = vault.list_accounts().unwrap_or_default();
-        let known_contact_domains =
-            collect_known_contact_domains_for(&vault, &accounts, None);
+        let known_contact_domains = HashSet::new();
         let configured_endpoint_accounts: HashSet<String> = vault
             .list_configured_endpoint_account_ids()
             .into_iter()
             .collect();
         let folders = vault.list_folders(None).unwrap_or_default();
-        let ledger_entries = vault.recent_ledger_entries(20).unwrap_or_default();
-        let whitelist_rules = vault.list_remote_whitelist().unwrap_or_default();
-        let quarantine_entries = vault.list_quarantined_attachments().unwrap_or_default();
-        let pgp_keys = vault.list_pgp_keys().unwrap_or_default();
-        let smime_certs = vault.list_smime_certs().unwrap_or_default();
-        let spam_stats = vault.load_spam_model_stats().unwrap_or_default();
-        let spam_rules = vault.list_spam_rules().unwrap_or_default();
-        let sync_cursors = vault.list_sync_cursors().unwrap_or_default();
-        let sync_failures = vault.list_sync_failures(None, 50).unwrap_or_default();
-        let engine_status = vault.probe_security_engine_status();
-        let sandbox_audit = vault.probe_sandbox_audit();
+        let ledger_entries = Vec::new();
+        let ledger_total_count = 0u64;
+        let whitelist_rules = Vec::new();
+        let quarantine_entries = Vec::new();
+        let pgp_keys = Vec::new();
+        let smime_certs = Vec::new();
+        let spam_stats = mail_core::domain::SpamModelStats::default();
+        let spam_rules = Vec::new();
+        let sync_cursors = Vec::new();
+        let sync_failures = Vec::new();
         let enterprise_policy = vault.enterprise_policy().clone();
-        let security_center =
-            SecurityCenterState::new(engine_status, sandbox_audit, enterprise_policy);
+        let security_center = SecurityCenterState::new_pending(enterprise_policy);
         let active_folder_id = "inbox".to_owned();
-        let messages = vault
-            .search_messages(None, Some(&active_folder_id), "", 200)
-            .unwrap_or_default();
-        let selected_msg_id = messages.first().map(|m| m.id.clone()).unwrap_or_default();
-        let active_attachments = if selected_msg_id.is_empty() {
-            Vec::new()
-        } else {
-            load_attachment_metas(&vault, &selected_msg_id)
-        };
+        let messages = Vec::new();
+        let selected_msg_id = String::new();
+        let active_attachments = Vec::new();
         let density = settings.message_density;
         let wizard = AccountWizardState::default();
 
@@ -540,13 +546,8 @@ impl TmailShell {
                 .masked(true)
                 .placeholder("Confirm New Master Password...")
         });
-        let account_identities: HashMap<String, AccountIdentityRecord> = vault
-            .list_account_identities()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| (r.account_id.clone(), r))
-            .collect();
-        let mail_filter_rules = vault.list_mail_filter_rules().unwrap_or_default();
+        let account_identities: HashMap<String, AccountIdentityRecord> = HashMap::new();
+        let mail_filter_rules = Vec::new();
         let identity_aliases_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("alias1@domain.com, alias2@domain.com")
         });
@@ -633,8 +634,8 @@ impl TmailShell {
                 .masked(true)
                 .placeholder("Thunderbird Primary Password (leave empty if none)")
         });
-        let tb_detected_profiles = vault.discover_thunderbird_profiles();
-        let pim = pim_actions::PimShellState::init(&vault, window, cx);
+        let tb_detected_profiles = Vec::new();
+        let pim = pim_actions::PimShellState::init_fast(window, cx);
 
         let wizard_label_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Display name (optional)"));
@@ -980,22 +981,15 @@ impl TmailShell {
         );
         window.set_rem_size(px(16.0 * f32::from(settings.ui_zoom_percent.clamp(90, 150)) / 100.0));
 
-        let initial_sandbox_caps = {
-            let audit = &security_center.sandbox_audit;
-            let detail = audit
-                .checks
-                .first()
-                .map(|c| c.detail.clone())
-                .unwrap_or_else(|| SandboxCapabilities::probe().detail);
-            SandboxCapabilities {
-                status: audit.overall_status,
-                detail,
-            }
+        let initial_sandbox_caps = SandboxCapabilities {
+            status: SandboxStatus::Enforced,
+            detail: "Probing OS sandbox in background...".to_owned(),
         };
-        let storage_stats = vault.blob_storage_stats();
-        let data_overview = vault.data_dir_overview();
+        let storage_stats = mail_app_host::storage_bridge::BlobStorageStats::default();
+        let data_overview = vault.data_dir_overview_fast();
         let v29 = v29_backup_storage::V29BackupStorageState::new(
             &settings.backup,
+            settings.remote_image_cache_max_mib,
             data_overview,
             window,
             cx,
@@ -1036,12 +1030,15 @@ impl TmailShell {
             messages,
             active_attachments,
             ledger_entries,
+            ledger_total_count,
+            ledger_popover_scroll: ScrollHandle::new(),
             selected_msg_id,
             density,
             filter: QuickFilter::All,
             prefer_plain_text: false,
             allow_remote_for_current: false,
             resolved_remote_images: HashMap::new(),
+            cached_remote_image_urls: HashSet::new(),
             remote_failed_reasons: HashMap::new(),
             auto_remote_attempted_msg_id: None,
             show_whitelist_popover: false,
@@ -1082,6 +1079,10 @@ impl TmailShell {
             selected_msg_ids: HashSet::new(),
             selection_anchor_id: None,
             list_scroll_handle: VirtualListScrollHandle::new(),
+            ulist_scroll_handle: UniformListScrollHandle::new(),
+            vlist: virtual_mailbox::VirtualMailboxState::new(),
+            bulk_sync_snap: BulkSyncLiveSnapshot::default(),
+            bulk_sync_watcher_started: false,
             sidebar_scroll_handle: ScrollHandle::new(),
             reader_scroll_handle: ScrollHandle::new(),
             settings_scroll_handle: ScrollHandle::new(),
@@ -1178,6 +1179,8 @@ impl TmailShell {
             import_in_flight: false,
             import_note: None,
             storage_stats,
+            settings_storage_loaded: false,
+            settings_storage_loading: false,
             storage_migrating: false,
             storage_migrate_pause: Arc::new(AtomicBool::new(false)),
             storage_gc_busy: false,
@@ -1191,19 +1194,14 @@ impl TmailShell {
         };
         shell.refresh_localized_placeholders(window, cx);
         shell.focus_handle.focus(window, cx);
-        shell.dispatch_selected_render(cx);
-        if shell.settings.auto_sync_idle {
-            shell.restart_idle_watcher(cx);
-        }
+        shell.start_initial_mailbox_load(cx);
+        shell.start_deferred_startup_hydration(cx);
         shell.start_offline_recovery_watcher(cx);
         shell.start_pim_reminder_watcher(cx);
         shell.start_notification_click_watcher(window, cx);
         shell.start_backup_schedule_watcher(cx);
-        if shell.settings.auto_check_updates
-            && !shell.settings.update_manifest_url.trim().is_empty()
-        {
-            shell.trigger_update_check(cx);
-        }
+        shell.start_bulk_sync_progress_watcher(cx);
+        shell.schedule_startup_background_sync(cx);
         shell
     }
 
@@ -1678,6 +1676,7 @@ impl TmailShell {
             .flex()
             .flex_col()
             .gap(p.sp(14.0))
+            .child(self.render_bulk_sync_settings_card(p, cx))
             .child(self.render_v25_network_and_av_cards(p, cx))
             .child(identities_card)
             .child(filters_card)
@@ -2496,6 +2495,7 @@ impl Render for TmailShell {
                     |this, cx| {
                         let _ = this.vault.clear_outbound_ledger();
                         this.ledger_entries.clear();
+                        this.ledger_total_count = 0;
                         cx.notify();
                     },
                     |this, rule_id, cx| {
@@ -2505,6 +2505,7 @@ impl Render for TmailShell {
                         cx.notify();
                     },
                     |this, cx| {
+                        this.security_center.probe_pending = false;
                         this.security_center.engine_status =
                             this.vault.probe_security_engine_status();
                         this.security_center.sandbox_audit = this.vault.probe_sandbox_audit();
@@ -3185,7 +3186,7 @@ impl Render for TmailShell {
                         ),
                 )
             })
-            .when(self.sandbox_caps.status != SandboxStatus::Enforced, |d| {
+            .when(!self.security_center.probe_pending && self.sandbox_caps.status != SandboxStatus::Enforced, |d| {
                 let lang = self.settings.language;
                 d.child(crate::gallery::render_fail_closed_banner(
                     &p,
@@ -3258,6 +3259,26 @@ pub fn build_shell_entity<V: 'static>(
     })
 }
 
+pub(crate) fn collect_known_contact_domains_fast_for(
+    vault: &LocalMailVault,
+    accounts: &[AccountRecord],
+    active_account_id: Option<&str>,
+) -> HashSet<String> {
+    let mut domains = HashSet::new();
+    if let Some(aid) = active_account_id {
+        if let Ok(set) = vault.list_known_contact_domains_fast(aid) {
+            domains.extend(set);
+        }
+    } else {
+        for acct in accounts {
+            if let Ok(set) = vault.list_known_contact_domains_fast(&acct.id) {
+                domains.extend(set);
+            }
+        }
+    }
+    domains
+}
+
 pub(crate) fn collect_known_contact_domains_for(
     vault: &LocalMailVault,
     accounts: &[AccountRecord],
@@ -3276,6 +3297,29 @@ pub(crate) fn collect_known_contact_domains_for(
         }
     }
     domains
+}
+
+pub(crate) fn message_belongs_to_active_view(
+    msg: &MessageRecord,
+    active_account_id: Option<&str>,
+    folder_filter: Option<&str>,
+    folders: &[FolderRecord],
+) -> bool {
+    if let Some(aid) = active_account_id {
+        if msg.account_id != aid {
+            return false;
+        }
+    }
+    if let Some(fid) = folder_filter {
+        if active_account_id.is_none() && fid.eq_ignore_ascii_case("inbox") {
+            return msg.folder_id.eq_ignore_ascii_case("inbox")
+                || folders.iter().any(|f| {
+                    f.id == msg.folder_id && f.kind == mail_core::presentation::FolderKind::Inbox
+                });
+        }
+        return msg.folder_id == fid;
+    }
+    true
 }
 
 pub(crate) fn sender_matches_known_domains(
@@ -3320,6 +3364,77 @@ mod tests {
 
         assert_eq!(sanitize_suggested_filename("../\u{202E}evil/invoice.pdf"), "evilinvoice.pdf");
         assert_eq!(infer_local_attachment_mime("report.bin", b"%PDF-1.7\n"), "application/pdf");
+
+        // Regression test: older selected messages beyond top-200 stay open across background sync
+        // refreshes when they still belong to Unified Inbox, single folder, or cross-folder search,
+        // and reset when moved out or switching accounts.
+        let folders = vec![
+            FolderRecord {
+                id: "gm:INBOX".to_owned(),
+                account_id: "gm".to_owned(),
+                remote_name: "INBOX".to_owned(),
+                label: "Inbox".to_owned(),
+                kind: mail_core::presentation::FolderKind::Inbox,
+                uid_validity: 1,
+                uid_next: 100,
+                highest_modseq: 1,
+                unread_count: 0,
+                total_count: 0,
+            },
+            FolderRecord {
+                id: "gm:Trash".to_owned(),
+                account_id: "gm".to_owned(),
+                remote_name: "Trash".to_owned(),
+                label: "Trash".to_owned(),
+                kind: mail_core::presentation::FolderKind::Trash,
+                uid_validity: 1,
+                uid_next: 10,
+                highest_modseq: 1,
+                unread_count: 0,
+                total_count: 0,
+            },
+        ];
+        let older_inbox_msg = MessageRecord {
+            id: "gm:INBOX-uid-42".to_owned(),
+            account_id: "gm".to_owned(),
+            folder_id: "gm:INBOX".to_owned(),
+            uid: Some(42),
+            gm_msgid: None,
+            gm_thrid: None,
+            message_id: None,
+            in_reply_to: None,
+            references_header: None,
+            thread_id: "thr-42".to_owned(),
+            subject: "Old mail".to_owned(),
+            sender_name: "Bob".to_owned(),
+            sender_address: "bob@example.invalid".to_owned(),
+            recipients_json: "[]".to_owned(),
+            date_epoch_ms: 1,
+            time_label: "2025".to_owned(),
+            date_group: "Earlier".to_owned(),
+            preview: String::new(),
+            tags_json: "[]".to_owned(),
+            spf_pass: false,
+            dkim_pass: false,
+            dmarc_pass: false,
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            phishing_warning: false,
+            scan_state: None,
+            mime_plan_version: 1,
+            mime_plan_json: None,
+            raw_blob_uuid: None,
+            reparse_version: 1,
+        };
+        assert!(message_belongs_to_active_view(&older_inbox_msg, None, Some("inbox"), &folders));
+        assert!(message_belongs_to_active_view(&older_inbox_msg, Some("gm"), Some("gm:INBOX"), &folders));
+        assert!(message_belongs_to_active_view(&older_inbox_msg, None, None, &folders));
+        assert!(!message_belongs_to_active_view(&older_inbox_msg, Some("qq"), Some("qq:INBOX"), &folders));
+        assert!(!message_belongs_to_active_view(&older_inbox_msg, Some("gm"), Some("gm:Trash"), &folders));
+        let mut trashed = older_inbox_msg;
+        trashed.folder_id = "gm:Trash".to_owned();
+        assert!(!message_belongs_to_active_view(&trashed, None, Some("inbox"), &folders));
     }
 
     #[test]
@@ -3359,6 +3474,7 @@ mod tests {
             viewport_width_px: 720,
             scale_factor_milli: 1000,
             dark_mode_adapt: false,
+            remote_images_fingerprint: 0,
         };
 
         let mut cache = RenderedMailCache::new(2, 10 * 1024 * 1024);

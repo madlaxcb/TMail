@@ -36,12 +36,14 @@ pub struct SecurityCenterState {
     pub forensic_mode_unlocked: bool,
     pub pending_forensic_confirm_id: Option<String>,
     pub eicar_self_test_report: Option<(BadgeTone, String)>,
+    pub probe_pending: bool,
     pub engine_status: EngineProbeStatus,
     pub sandbox_audit: SandboxAuditReport,
     pub enterprise_policy: EnterprisePolicy,
 }
 
 impl SecurityCenterState {
+    #[allow(dead_code)]
     pub fn new(
         engine_status: EngineProbeStatus,
         sandbox_audit: SandboxAuditReport,
@@ -53,13 +55,48 @@ impl SecurityCenterState {
             forensic_mode_unlocked: false,
             pending_forensic_confirm_id: None,
             eicar_self_test_report: None,
+            probe_pending: false,
             engine_status,
             sandbox_audit,
             enterprise_policy,
         }
     }
 
+    /// Initializes Security Center immediately with zero blocking subprocess/OS probes.
+    /// Background startup hydration fills the live AV/sandbox audit shortly after first paint.
+    pub fn new_pending(enterprise_policy: EnterprisePolicy) -> Self {
+        Self {
+            active_tab: SecurityCenterTab::Quarantine,
+            ledger_filter: None,
+            forensic_mode_unlocked: false,
+            pending_forensic_confirm_id: None,
+            eicar_self_test_report: None,
+            probe_pending: true,
+            engine_status: EngineProbeStatus {
+                engine_name: "Detecting...".to_owned(),
+                available: false,
+                signature_version: None,
+                signature_age_days: None,
+                outdated: false,
+                detail: "Probing local security engine in background...".to_owned(),
+            },
+            sandbox_audit: SandboxAuditReport {
+                platform: if cfg!(target_os = "windows") {
+                    "windows"
+                } else {
+                    "linux"
+                },
+                overall_status: SandboxStatus::Enforced,
+                checks: Vec::new(),
+            },
+            enterprise_policy,
+        }
+    }
+
     pub fn has_attention_dot(&self, quarantine_count: usize) -> bool {
+        if self.probe_pending {
+            return quarantine_count > 0;
+        }
         quarantine_count > 0
             || self.sandbox_audit.overall_status != SandboxStatus::Enforced
             || !self.engine_status.available
@@ -165,8 +202,8 @@ pub fn render_security_center<V: 'static>(
                                 .text_color(p.text_secondary)
                                 .child(tr(
                                     lang,
-                                    "Quarantine isolation, 5-category egress ledger, composite whitelists, and AV/sandbox telemetry.",
-                                    "隔离区管控、5 类外联账本、复合白名单与杀毒/沙箱状态。",
+                                    "Quarantine isolation, 7-category egress ledger, composite whitelists, and AV/sandbox telemetry.",
+                                    "隔离区管控、7 类外联账本、复合白名单与杀毒/沙箱状态。",
                                 )),
                         ),
                 ),
@@ -555,6 +592,22 @@ pub fn render_security_center<V: 'static>(
                                         EgressCategory::ManualUpdateCheck,
                                     ),
                                     Some(EgressCategory::ManualUpdateCheck),
+                                ))
+                                .child(filter_btn(
+                                    "sc-leg-backup",
+                                    mail_core::presentation::egress_category_label(
+                                        lang,
+                                        EgressCategory::CloudBackup,
+                                    ),
+                                    Some(EgressCategory::CloudBackup),
+                                ))
+                                .child(filter_btn(
+                                    "sc-leg-net",
+                                    mail_core::presentation::egress_category_label(
+                                        lang,
+                                        EgressCategory::DnsAndProxy,
+                                    ),
+                                    Some(EgressCategory::DnsAndProxy),
                                 )),
                         )
                         .child(
@@ -710,7 +763,9 @@ pub fn render_security_center<V: 'static>(
             } else {
                 BadgeTone::Neutral
             });
-            let eng_tone = if !state.engine_status.available || state.engine_status.outdated {
+            let eng_tone = if state.probe_pending {
+                BadgeTone::Info
+            } else if !state.engine_status.available || state.engine_status.outdated {
                 BadgeTone::Warning
             } else {
                 BadgeTone::Success
@@ -740,7 +795,14 @@ pub fn render_security_center<V: 'static>(
                                     div()
                                         .text_size(px(13.0))
                                         .text_color(efg)
-                                        .child(if lang.is_zh() {
+                                        .child(if state.probe_pending {
+                                            tr(
+                                                lang,
+                                                "AV Engine: Probing local security engine...",
+                                                "杀毒引擎：正在后台检测本地安全引擎...",
+                                            )
+                                            .to_owned()
+                                        } else if lang.is_zh() {
                                             format!(
                                                 "杀毒引擎：{}（{}）",
                                                 state.engine_status.engine_name,
@@ -770,7 +832,16 @@ pub fn render_security_center<V: 'static>(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(p.text_secondary)
-                                        .child(state.engine_status.detail.clone()),
+                                        .child(if state.probe_pending {
+                                            tr(
+                                                lang,
+                                                "Probing local security engine in background...",
+                                                "正在后台检测本地杀毒引擎与沙箱状态...",
+                                            )
+                                            .to_owned()
+                                        } else {
+                                            state.engine_status.detail.clone()
+                                        }),
                                 ),
                         )
                         .child(

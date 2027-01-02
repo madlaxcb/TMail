@@ -38,11 +38,78 @@ const ACTIVE_THREAT_MARKERS: &[&str] = &[
     "/GoToR",
 ];
 
+fn is_pdf_delim_or_ws(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | 0x0C
+            | 0x00
+            | b'('
+            | b')'
+            | b'<'
+            | b'>'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'/'
+            | b'%'
+    )
+}
+
+/// Scans PDF object dictionaries (outside binary `stream ... endstream` payloads) for
+/// active-threat tokens requiring a PDF delimiter boundary so compressed fonts/images
+/// and unrelated names like `/JSON` or `/AABC` never trigger false positives.
 fn detect_active_threats(raw: &[u8]) -> Vec<String> {
+    let mut dict_bytes = Vec::with_capacity(raw.len().min(256 * 1024));
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_s) = raw[pos..].windows(6).position(|w| w == b"stream") else {
+            dict_bytes.extend_from_slice(&raw[pos..]);
+            break;
+        };
+        let abs_s = pos + rel_s;
+        if abs_s > 0 && raw[abs_s - 1].is_ascii_alphanumeric() {
+            dict_bytes.extend_from_slice(&raw[pos..abs_s + 6]);
+            pos = abs_s + 6;
+            continue;
+        }
+        let s_idx = abs_s + 6;
+        let data_start = if raw.get(s_idx..s_idx + 2) == Some(b"\r\n") {
+            s_idx + 2
+        } else if raw.get(s_idx) == Some(&b'\n') || raw.get(s_idx) == Some(&b'\r') {
+            s_idx + 1
+        } else {
+            dict_bytes.extend_from_slice(&raw[pos..s_idx]);
+            pos = s_idx;
+            continue;
+        };
+        dict_bytes.extend_from_slice(&raw[pos..abs_s]);
+        dict_bytes.push(b' ');
+        let Some(rel_e) = raw[data_start..].windows(9).position(|w| w == b"endstream") else {
+            break;
+        };
+        pos = data_start + rel_e + 9;
+    }
+
     let mut found = Vec::new();
     for marker in ACTIVE_THREAT_MARKERS {
         let needle = marker.as_bytes();
-        if raw.windows(needle.len()).any(|w| w == needle) {
+        let hit = dict_bytes
+            .windows(needle.len())
+            .enumerate()
+            .any(|(idx, w)| {
+                if w != needle {
+                    return false;
+                }
+                match dict_bytes.get(idx + needle.len()) {
+                    None => true,
+                    Some(&after) => is_pdf_delim_or_ws(after),
+                }
+            });
+        if hit {
             found.push((*marker).to_owned());
         }
     }
@@ -213,7 +280,7 @@ fn parse_tounicode_cmap(stream_text: &str, cmap: &mut HashMap<Vec<u8>, String>) 
                     let lo_val = lo.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
                     let hi_val = hi.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
                     let mut dst_u16 = u16::from_be_bytes([dst_start[0], dst_start[1]]);
-                    let span = hi_val.saturating_sub(lo_val).min(512);
+                    let span = hi_val.saturating_sub(lo_val).min(4096);
                     for offset in 0..=span {
                         if cmap.len() >= MAX_CMAP_ENTRIES {
                             break;
@@ -237,7 +304,57 @@ fn u32_to_be_bytes(val: u32, width: usize) -> Vec<u8> {
     raw[4 - w..].to_vec()
 }
 
-fn decode_pdf_bytes_with_cmap(bytes: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
+fn is_cjk_or_fullwidth_bmp(u: u16) -> bool {
+    matches!(
+        u,
+        0x2000..=0x206F
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+    )
+}
+
+fn try_decode_raw_utf16be_cjk(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    let mut cjk_hits = 0usize;
+    let mut ascii_hits = 0usize;
+    for chunk in bytes.chunks_exact(2) {
+        let u = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if (0xD800..=0xDFFF).contains(&u) {
+            return None;
+        }
+        if is_cjk_or_fullwidth_bmp(u) {
+            cjk_hits += 1;
+        } else if (0x0020..=0x007E).contains(&u) || matches!(u, 0x0009 | 0x000A | 0x000D) {
+            ascii_hits += 1;
+        } else if (0x00A0..=0x00FF).contains(&u) {
+            // Allow common Latin-1 punctuation/symbols mixed into CJK strings.
+        } else {
+            return None;
+        }
+        units.push(u);
+    }
+    let total = units.len();
+    if cjk_hits > 0 && (cjk_hits + ascii_hits) * 2 >= total {
+        String::from_utf16(&units).ok()
+    } else {
+        None
+    }
+}
+
+fn decode_pdf_bytes_with_cmap(
+    bytes: &[u8],
+    cmap: &HashMap<Vec<u8>, String>,
+    force_utf16be_font: bool,
+) -> String {
     if bytes.is_empty() {
         return String::new();
     }
@@ -245,6 +362,31 @@ fn decode_pdf_bytes_with_cmap(bytes: &[u8], cmap: &HashMap<Vec<u8>, String>) -> 
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         if let Some(s) = decode_utf16be_to_string(&bytes[2..]) {
             return s;
+        }
+    }
+    // Active font declared as CID `Identity-H` without overriding CMap: decode directly
+    // as UTF-16BE first so even 1-char CJK words whose bytes happen to be printable ASCII
+    // (e.g. U+5355 `单` = 0x53 0x55 = "SU") decode accurately.
+    if force_utf16be_font && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+        if !cmap.is_empty() {
+            let mut mapped = String::new();
+            let mut all_hit = true;
+            for chunk in bytes.chunks_exact(2) {
+                if let Some(s) = cmap.get(chunk) {
+                    mapped.push_str(s);
+                } else {
+                    all_hit = false;
+                    break;
+                }
+            }
+            if all_hit && !mapped.is_empty() {
+                return mapped;
+            }
+        }
+        if let Some(s) = decode_utf16be_to_string(bytes) {
+            if s.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) {
+                return s;
+            }
         }
     }
     // Try CMap lookup (prefer 2-byte CID codes when even length, then 1-byte fallback).
@@ -258,7 +400,15 @@ fn decode_pdf_bytes_with_cmap(bytes: &[u8], cmap: &HashMap<Vec<u8>, String>) -> 
                     hits += 1;
                 }
             }
-            if hits > 0 {
+            if hits == bytes.len() / 2 && hits > 0 {
+                return mapped;
+            }
+            // Partial 2-byte hit only if bytes look like non-ASCII CIDs.
+            if hits > 0
+                && !bytes
+                    .iter()
+                    .all(|&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+            {
                 return mapped;
             }
         }
@@ -270,20 +420,35 @@ fn decode_pdf_bytes_with_cmap(bytes: &[u8], cmap: &HashMap<Vec<u8>, String>) -> 
                 hits1 += 1;
             }
         }
-        if hits1 > 0 {
+        if hits1 == bytes.len() && hits1 > 0 {
             return mapped1;
         }
     }
     // Fallback: UTF-16BE if every high byte is 0x00 (common ASCII-in-CID hex strings).
     if bytes.len() >= 2
         && bytes.len().is_multiple_of(2)
-        && bytes.chunks_exact(2).all(|c| c[0] == 0 && (0x20..=0x7E).contains(&c[1]))
+        && bytes
+            .chunks_exact(2)
+            .all(|c| c[0] == 0 && (0x20..=0x7E).contains(&c[1]))
     {
         return bytes.chunks_exact(2).map(|c| c[1] as char).collect();
     }
+    // Pure printable ASCII strings (e.g. Latin fonts: `NovixLink.com`, `$5.99CAD`).
+    if bytes
+        .iter()
+        .all(|&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+    {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    // TCPDF / CID Identity-H raw UTF-16BE CJK strings without BOM (e.g. `未付款`, `交易记录`).
+    if let Some(s) = try_decode_raw_utf16be_cjk(bytes) {
+        return s;
+    }
     // Fallback: valid UTF-8 or printable ASCII/Latin-1.
     if let Ok(s) = std::str::from_utf8(bytes) {
-        if s.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) {
+        if s.chars()
+            .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        {
             return s.to_owned();
         }
     }
@@ -312,13 +477,65 @@ fn push_pdf_fragment(out: &mut String, frag: &str) {
     out.push_str(trimmed);
 }
 
+/// Scans uncompressed PDF object dictionaries for font resource names (e.g. `/F2`) that
+/// reference `/Identity-H` or `/Identity-V` CID fonts so raw UTF-16BE strings inside `Tf`
+/// blocks decode accurately even for single-glyph ASCII-overlapping CJK code points.
+fn collect_identity_h_font_names(raw: &[u8]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let s = String::from_utf8_lossy(raw);
+    let mut identity_objs = std::collections::HashSet::new();
+    for (idx, _) in s.match_indices("/Identity-H") {
+        // Walk backwards to nearest `N 0 obj`.
+        let before = &s[..idx];
+        if let Some(obj_pos) = before.rfind(" obj") {
+            let head = before[..obj_pos].trim_end();
+            let mut parts = head.rsplit_once(|c: char| !c.is_ascii_digit());
+            if let Some((prefix, gen)) = parts {
+                if gen == "0" {
+                    let prefix_trim = prefix.trim_end();
+                    let num = prefix_trim
+                        .rsplit(|c: char| !c.is_ascii_digit())
+                        .next()
+                        .unwrap_or("");
+                    if !num.is_empty() {
+                        identity_objs.insert(num.to_owned());
+                    }
+                }
+            }
+            let _ = parts.take();
+        }
+    }
+    if identity_objs.is_empty() {
+        return out;
+    }
+    for obj_num in &identity_objs {
+        let needle = format!("{obj_num} 0 R");
+        for (pos, _) in s.match_indices(&needle) {
+            let before = &s[..pos].trim_end();
+            if let Some(slash) = before.rfind('/') {
+                let name = before[slash + 1..].trim();
+                if !name.is_empty()
+                    && name.len() <= 16
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'+')
+                {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn extract_pdf_text_operators(
     stream_bytes: &[u8],
     cmap: &HashMap<Vec<u8>, String>,
+    identity_fonts: &std::collections::HashSet<String>,
     out: &mut String,
 ) {
     let mut i = 0usize;
     let mut in_bt = false;
+    let mut last_font_name = String::new();
+    let mut active_font_is_identity = false;
     let mut line_buf = String::new();
     let flush_line = |line_buf: &mut String, out: &mut String| {
         let t = line_buf.trim();
@@ -388,8 +605,22 @@ fn extract_pdf_text_operators(
                     i += 1;
                 }
             }
-            let decoded = decode_pdf_bytes_with_cmap(&raw_str, cmap);
+            let decoded = decode_pdf_bytes_with_cmap(&raw_str, cmap, active_font_is_identity);
             push_pdf_fragment(&mut line_buf, &decoded);
+            continue;
+        }
+        if b == b'/' && in_bt {
+            i += 1;
+            let start = i;
+            while i < stream_bytes.len()
+                && (stream_bytes[i].is_ascii_alphanumeric()
+                    || matches!(stream_bytes[i], b'_' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            if i > start {
+                last_font_name = String::from_utf8_lossy(&stream_bytes[start..i]).into_owned();
+            }
             continue;
         }
         if b == b'<' && in_bt {
@@ -406,7 +637,7 @@ fn extract_pdf_text_operators(
             if i < stream_bytes.len() {
                 i += 1;
             }
-            let decoded = decode_pdf_bytes_with_cmap(&hex_raw, cmap);
+            let decoded = decode_pdf_bytes_with_cmap(&hex_raw, cmap, active_font_is_identity);
             push_pdf_fragment(&mut line_buf, &decoded);
             continue;
         }
@@ -425,7 +656,11 @@ fn extract_pdf_text_operators(
                 }
                 b"ET" => {
                     in_bt = false;
+                    active_font_is_identity = false;
                     flush_line(&mut line_buf, out);
+                }
+                b"Tf" if in_bt => {
+                    active_font_is_identity = identity_fonts.contains(&last_font_name);
                 }
                 b"Td" | b"TD" | b"T*" | b"Tm" | b"'" | b"\""
                     if in_bt && !line_buf.trim().is_empty() =>
@@ -536,7 +771,8 @@ fn extract_streams_and_text(raw: &[u8], stripped_threats: &mut Vec<String>) -> S
         pos = data_start + rel_end + 9;
     }
 
-    // Pass 1: Collect /ToUnicode CMap tables from all streams.
+    // Pass 1: Collect /ToUnicode CMap tables and /Identity-H font resource names.
+    let identity_fonts = collect_identity_h_font_names(raw);
     let mut cmap: HashMap<Vec<u8>, String> = HashMap::new();
     for stream in &decoded_streams {
         let s = String::from_utf8_lossy(stream);
@@ -550,7 +786,7 @@ fn extract_streams_and_text(raw: &[u8], stripped_threats: &mut Vec<String>) -> S
     for stream in &decoded_streams {
         let s = String::from_utf8_lossy(stream);
         if s.contains("BT") && (s.contains("Tj") || s.contains("TJ") || s.contains('\'')) {
-            extract_pdf_text_operators(stream, &cmap, &mut extracted);
+            extract_pdf_text_operators(stream, &cmap, &identity_fonts, &mut extracted);
         }
         if extracted.len() >= 128 * 1024 {
             break;
@@ -770,6 +1006,77 @@ mod tests {
             .result
             .stripped_threats
             .contains(&"BoundedPdfStreamCountBlocked".to_owned()));
+    }
+
+    #[test]
+    fn tcpdf_raw_utf16be_cjk_literal_strings_and_identity_h_decode_cleanly_without_false_aa() {
+        let encode_pdf_utf16be_literal = |s: &str| -> Vec<u8> {
+            let mut out = vec![b'('];
+            for u in s.encode_utf16() {
+                for b in u.to_be_bytes() {
+                    if matches!(b, b'(' | b')' | b'\\') {
+                        out.push(b'\\');
+                    }
+                    out.push(b);
+                }
+            }
+            out.push(b')');
+            out
+        };
+        let mut content = Vec::new();
+        content.extend_from_slice(b"BT /F1 10 Tf (NovixLink.com) Tj ET\n");
+        content.extend_from_slice(b"BT /F2 12 Tf ");
+        content.extend_from_slice(&encode_pdf_utf16be_literal("未付款"));
+        content.extend_from_slice(b" Tj ET\n");
+        content.extend_from_slice(b"BT /F2 12 Tf ");
+        content.extend_from_slice(&encode_pdf_utf16be_literal("账单日期"));
+        content.extend_from_slice(b" Tj ET\n");
+        content.extend_from_slice(b"BT /F2 12 Tf ");
+        content.extend_from_slice(&encode_pdf_utf16be_literal("交易记录"));
+        content.extend_from_slice(b" Tj ET\n");
+        content.extend_from_slice(b"BT /F2 12 Tf ");
+        content.extend_from_slice(&encode_pdf_utf16be_literal("没有交易记录"));
+        content.extend_from_slice(b" Tj ET\n");
+        content.extend_from_slice(b"BT /F1 10 Tf ($5.99CAD) Tj ET\n");
+        // Random binary stream containing `/AA` must NOT trigger false active threat!
+        content.extend_from_slice(b"% /AA /JS binary noise\n");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(
+            b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+              2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+              3 0 obj << /Type /Page /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> >> endobj\n\
+              4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+              5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /STSongStd-Light /Encoding /Identity-H >> endobj\n\
+              6 0 obj << /Length 999 >>\nstream\n",
+        );
+        pdf.extend_from_slice(&content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let req = PdfPreviewRequest {
+            request_id: 99,
+            account_id: "acct".to_owned(),
+            attachment_id: "att-tcpdf".to_owned(),
+            filename: "invoice-40524.pdf".to_owned(),
+            raw_byte_len: pdf.len(),
+            viewport_width_px: 640,
+            scale_factor_milli: 1000,
+            pixel_format: PixelFormat::Bgra8,
+            dark_mode_adapt: false,
+        };
+        let out = inspect_and_render_pdf_preview(&req, SandboxStatus::Enforced, &pdf);
+        let txt = &out.result.extracted_text;
+        assert!(txt.contains("NovixLink.com"), "got: {txt}");
+        assert!(txt.contains("$5.99CAD"), "got: {txt}");
+        assert!(txt.contains("未付款"), "expected 未付款 (not g*Nk>), got: {txt}");
+        assert!(txt.contains("账单日期"), "expected 账单日期 (not &SUeg), got: {txt}");
+        assert!(txt.contains("交易记录"), "expected 交易记录 (not Nf_U), got: {txt}");
+        assert!(txt.contains("没有交易记录"), "expected 没有交易记录 (not lgNf_U), got: {txt}");
+        assert!(
+            out.result.stripped_threats.is_empty(),
+            "binary /AA or /JS inside stream must not false-positive: {:?}",
+            out.result.stripped_threats
+        );
     }
 
     #[test]

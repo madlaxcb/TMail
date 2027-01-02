@@ -60,6 +60,7 @@ pub struct ImapFetchedMetadata {
     pub gm_thrid: Option<u64>,
     pub seen: bool,
     pub flagged: bool,
+    pub has_flags: bool,
     pub subject: String,
     pub sender_name: String,
     pub sender_address: String,
@@ -454,12 +455,32 @@ fn parse_sexp(raw: &[u8], pos: &mut usize, depth: usize) -> Result<ImapSexp, Str
 }
 
 /// Converts a parsed IMAP FETCH item into typed metadata + `MimePlanV1`.
+/// Merges split untagged `* <seq> FETCH (...)` responses for the same sequence number
+/// (e.g. when Gmail/163/Exchange emit `FLAGS (\Seen)` on a separate line from `UID`).
+pub fn merge_split_fetch_events(events: Vec<ImapUntaggedEvent>) -> Vec<ImapFetchItem> {
+    let mut by_seq: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut out: Vec<ImapFetchItem> = Vec::new();
+    for ev in events {
+        if let ImapUntaggedEvent::Fetch(mut item) = ev {
+            if let Some(&idx) = by_seq.get(&item.seq) {
+                out[idx].entries.append(&mut item.entries);
+            } else {
+                let idx = out.len();
+                by_seq.insert(item.seq, idx);
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
 pub fn decode_fetch_metadata(item: &ImapFetchItem) -> Result<ImapFetchedMetadata, String> {
     let mut uid = 0u32;
     let mut gm_msgid = None;
     let mut gm_thrid = None;
     let mut seen = false;
     let mut flagged = false;
+    let mut has_flags = false;
     let mut subject = String::new();
     let mut sender_name = String::new();
     let mut sender_address = String::new();
@@ -498,6 +519,7 @@ pub fn decode_fetch_metadata(item: &ImapFetchItem) -> Result<ImapFetchedMetadata
             }
             "FLAGS" => {
                 if let ImapSexp::List(flags) = val {
+                    has_flags = true;
                     for f in flags {
                         let s = f.as_text().unwrap_or_default().to_ascii_lowercase();
                         if s == "\\seen" {
@@ -589,6 +611,7 @@ pub fn decode_fetch_metadata(item: &ImapFetchItem) -> Result<ImapFetchedMetadata
         gm_thrid,
         seen,
         flagged,
+        has_flags,
         subject,
         sender_name,
         sender_address,
@@ -1168,6 +1191,63 @@ impl ImapClient {
         Ok(uids)
     }
 
+    /// Fetches `(UID, seen, flagged, has_flags)` for a bounded sequence-number range so
+    /// both bulk backfill and incremental sync can reconcile server flags with zero extra RTTs.
+    pub fn fetch_seq_range_uid_flags(
+        &mut self,
+        start_seq: u32,
+        end_seq: u32,
+    ) -> Result<Vec<(u32, u32, bool, bool, bool)>, String> {
+        if start_seq == 0 || end_seq < start_seq {
+            return Ok(Vec::new());
+        }
+        let resp = self.send_cmd(&format!("FETCH {start_seq}:{end_seq} (UID FLAGS)"))?;
+        let merged = merge_split_fetch_events(resp.untagged);
+        let mut out = Vec::with_capacity(merged.len());
+        for item in merged {
+            let mut uid = 0u32;
+            let mut seen = false;
+            let mut flagged = false;
+            let mut has_flags = false;
+            let mut i = 0usize;
+            while i + 1 < item.entries.len() {
+                let key = item.entries[i]
+                    .as_text()
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                match key.as_str() {
+                    "UID" => {
+                        if let Some(u) = item.entries[i + 1]
+                            .as_text()
+                            .and_then(|s| s.parse::<u32>().ok())
+                        {
+                            uid = u;
+                        }
+                    }
+                    "FLAGS" => {
+                        if let ImapSexp::List(flags) = &item.entries[i + 1] {
+                            has_flags = true;
+                            for f in flags {
+                                let s = f.as_text().unwrap_or_default().to_ascii_lowercase();
+                                if s == "\\seen" {
+                                    seen = true;
+                                } else if s == "\\flagged" {
+                                    flagged = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 2;
+            }
+            if uid != 0 {
+                out.push((item.seq, uid, seen, flagged, has_flags));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn fetch_uid_metadata_batch(
         &mut self,
         uids: &[u32],
@@ -1184,9 +1264,13 @@ impl ImapClient {
             gmail_ext
         );
         let resp = self.send_cmd(&cmd)?;
-        let mut out = Vec::with_capacity(uids.len());
-        for ev in resp.untagged {
-            if let ImapUntaggedEvent::Fetch(item) = ev {
+        let merged = merge_split_fetch_events(resp.untagged);
+        let mut out = Vec::with_capacity(merged.len());
+        for item in merged {
+            if item.entries.windows(2).any(|w| {
+                w[0].as_text()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("UID"))
+            }) {
                 out.push(decode_fetch_metadata(&item)?);
             }
         }

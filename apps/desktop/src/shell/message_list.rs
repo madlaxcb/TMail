@@ -5,17 +5,36 @@ use crate::theme::TmailPalette;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Div, Focusable as _, InteractiveElement,
     IntoElement as _, MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px, size,
+    prelude::FluentBuilder as _, px, size, uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::Input;
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::v_virtual_list;
-use mail_core::domain::{MessageRecord, PendingActionKind};
-use mail_core::presentation::{BadgeTone, MessageDensity, tr};
+use mail_core::domain::{
+    BulkSyncRunStatus, MessageListItem, MessageRecord, PendingActionKind,
+};
+use mail_core::presentation::{BadgeTone, MessageDensity, MessageRow, tr};
 use mail_core::threading::build_jwz_thread_rows;
 use std::collections::HashSet;
 use std::rc::Rc;
+
+fn list_item_to_row(item: &MessageListItem, lang: mail_core::domain::UiLanguage) -> MessageRow {
+    MessageRow {
+        id: item.id.clone(),
+        account_id: item.account_id.clone(),
+        sender_name: item.sender_name.clone(),
+        sender_address: item.sender_address.clone(),
+        subject: item.subject.clone(),
+        preview: item.preview.clone(),
+        time_label: mail_core::presentation::localized_time_label(lang, &item.time_label),
+        date_group: item.date_group.clone(),
+        unread: item.unread,
+        has_attachments: item.has_attachments,
+        phishing_warning: item.phishing_warning,
+        scan_state: None,
+    }
+}
 
 impl TmailShell {
     pub(crate) fn render_message_list(
@@ -59,6 +78,7 @@ impl TmailShell {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.filter = f;
+                    this.refresh_vlist_query(cx);
                     cx.notify();
                 }))
                 .child(label)
@@ -136,7 +156,14 @@ impl TmailShell {
             .iter()
             .map(|r| self.messages[r.msg_idx].id.clone())
             .collect();
-        let message_count = flat_rows.len();
+        let vlist_total = self.vlist.total_rows;
+        let use_uniform_vlist =
+            (!self.settings.threaded_view || vlist_total > 5_000) && vlist_total > 0;
+        let message_count = if vlist_total > 0 {
+            vlist_total
+        } else {
+            flat_rows.len()
+        };
 
         let width_px = px(list_width_px.max(260.0));
         let row_h = px(f32::from(self.density.row_height_px()));
@@ -402,6 +429,7 @@ impl TmailShell {
                                                 this.settings.threaded_view =
                                                     !this.settings.threaded_view;
                                                 this.persist_settings();
+                                                this.refresh_vlist_query(cx);
                                                 cx.notify();
                                             }))
                                             .child(if self.settings.threaded_view {
@@ -792,7 +820,7 @@ impl TmailShell {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .when(display_rc.is_empty(), |d| {
+                    .when(!use_uniform_vlist && display_rc.is_empty(), |d| {
                         d.p(p.sp(16.0)).child(
                             div()
                                 .p(p.sp(12.0))
@@ -891,7 +919,374 @@ impl TmailShell {
                                 ),
                         )
                     })
-                    .when(!display_rc.is_empty(), |d| {
+                    .when(use_uniform_vlist, |d| {
+                        let shell_entity = cx.entity().clone();
+                        let shell_weak_u = cx.entity().downgrade();
+                        let selected_id_u = selected_id.clone();
+                        let multi_ids_u = multi_selected_ids.clone();
+                        d.child(
+                            uniform_list(
+                                "tmail-msg-ulist",
+                                vlist_total,
+                                move |range, _window, cx| {
+                                    shell_entity.update(cx, |shell, cx| {
+                                        shell.request_vlist_pages(range.clone(), cx);
+                                        let mut out: Vec<AnyElement> =
+                                            Vec::with_capacity(range.len());
+                                        for row_idx in range {
+                                            let Some(item) = shell.vlist.peek_row(row_idx).cloned()
+                                            else {
+                                                out.push(
+                                                    div()
+                                                        .id(("msg-skel", row_idx))
+                                                        .w_full()
+                                                        .h(row_h)
+                                                        .px(palette.sp(12.0))
+                                                        .border_b_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .bg(palette.list)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .justify_center()
+                                                        .gap(palette.sp(4.0))
+                                                        .child(
+                                                            div()
+                                                                .w(palette.sp(120.0))
+                                                                .h(palette.sp(8.0))
+                                                                .rounded(palette.r_sm)
+                                                                .bg(palette.subtle_fill),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(palette.sp(210.0))
+                                                                .h(palette.sp(8.0))
+                                                                .rounded(palette.r_sm)
+                                                                .bg(palette.subtle_fill),
+                                                        )
+                                                        .into_any_element(),
+                                                );
+                                                continue;
+                                            };
+                                            let row_vm = list_item_to_row(&item, lang);
+                                            let is_sel = item.id == selected_id_u;
+                                            let is_multi = multi_ids_u.contains(&item.id);
+                                            let row_tags: Vec<String> =
+                                                serde_json::from_str(&item.tags_json)
+                                                    .unwrap_or_default();
+                                            let matched_acct = shell
+                                                .accounts
+                                                .iter()
+                                                .find(|a| a.id == item.account_id);
+                                            let acct_label = if shell.active_account_id.is_none() {
+                                                matched_acct.map(|a| a.label.as_str())
+                                            } else {
+                                                None
+                                            };
+                                            let acct_color_idx = matched_acct
+                                                .map(|a| usize::from(a.color_index))
+                                                .unwrap_or(0);
+                                            let badge = if shell.settings.threaded_view
+                                                && item.thread_count > 1
+                                            {
+                                                Some((item.thread_count as usize, false))
+                                            } else {
+                                                None
+                                            };
+
+                                            let mid_click = item.id.clone();
+                                            let aid_click = item.account_id.clone();
+                                            let subj_click = item.subject.clone();
+                                            let unread_click = item.unread;
+                                            let mid_mid = item.id.clone();
+                                            let subj_mid = item.subject.clone();
+                                            let mid_ctx = item.id.clone();
+                                            let aid_ctx = item.account_id.clone();
+                                            let subj_ctx = item.subject.clone();
+                                            let unread_ctx = item.unread;
+                                            let starred_ctx = item.starred;
+                                            let sw_click = shell_weak_u.clone();
+                                            let sw_mid = shell_weak_u.clone();
+                                            let sw_ctx = shell_weak_u.clone();
+
+                                            let drag_payload = DraggedMessages {
+                                                account_ids: vec![item.account_id.clone()],
+                                                message_ids: vec![item.id.clone()],
+                                                label: if lang.is_zh() {
+                                                    format!("移动：{}", item.subject)
+                                                } else {
+                                                    format!("Move: {}", item.subject)
+                                                },
+                                            };
+
+                                            out.push(
+                                                div()
+                                                    .id(("msg-urow", row_idx))
+                                                    .w_full()
+                                                    .cursor_pointer()
+                                                    .on_drag(drag_payload, move |drag, _, _, cx| {
+                                                        let lbl = drag.label.clone();
+                                                        cx.new(|_| DragMessageBadge {
+                                                            label: lbl,
+                                                            palette,
+                                                        })
+                                                    })
+                                                    .on_click(move |ev: &ClickEvent, _, cx| {
+                                                        let mods = ev.modifiers();
+                                                        let ctrl = mods.control || mods.platform;
+                                                        let shift = mods.shift;
+                                                        let _ = sw_click.update(cx, |this, cx| {
+                                                            if ev.click_count() >= 2 {
+                                                                this.select_virtual_message_by_id(
+                                                                    &mid_click,
+                                                                    &aid_click,
+                                                                    unread_click,
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                                this.open_message_in_tab(
+                                                                    &mid_click,
+                                                                    &subj_click,
+                                                                    cx,
+                                                                );
+                                                                return;
+                                                            }
+                                                            this.select_virtual_message_with_modifiers(
+                                                                row_idx,
+                                                                mid_click.clone(),
+                                                                aid_click.clone(),
+                                                                unread_click,
+                                                                ctrl,
+                                                                shift,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Middle,
+                                                        move |_, _, cx| {
+                                                            let _ = sw_mid.update(cx, |this, cx| {
+                                                                this.open_message_in_tab(
+                                                                    &mid_mid,
+                                                                    &subj_mid,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .context_menu(move |menu, _window, _cx| {
+                                                        let sw_tab = sw_ctx.clone();
+                                                        let sw_rep = sw_ctx.clone();
+                                                        let sw_fwd = sw_ctx.clone();
+                                                        let sw_read = sw_ctx.clone();
+                                                        let sw_star = sw_ctx.clone();
+                                                        let sw_arc = sw_ctx.clone();
+                                                        let sw_del = sw_ctx.clone();
+                                                        let mid1 = mid_ctx.clone();
+                                                        let sub1 = subj_ctx.clone();
+                                                        let mid2 = mid_ctx.clone();
+                                                        let aid2 = aid_ctx.clone();
+                                                        let mid3 = mid_ctx.clone();
+                                                        let aid3 = aid_ctx.clone();
+                                                        let mid4 = mid_ctx.clone();
+                                                        let aid4 = aid_ctx.clone();
+                                                        let mid5 = mid_ctx.clone();
+                                                        let aid5 = aid_ctx.clone();
+                                                        let mid6 = mid_ctx.clone();
+                                                        let aid6 = aid_ctx.clone();
+                                                        let mid7 = mid_ctx.clone();
+                                                        let aid7 = aid_ctx.clone();
+                                                        menu.item(
+                                                            PopupMenuItem::new(tr(
+                                                                lang,
+                                                                "Open in New Tab",
+                                                                "在新标签页中打开",
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = sw_tab.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.open_message_in_tab(
+                                                                            &mid1, &sub1, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new(tr(
+                                                                lang, "Reply", "回复",
+                                                            ))
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = sw_rep.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.select_virtual_message_by_id(
+                                                                            &mid2, &aid2, false,
+                                                                            true, cx,
+                                                                        );
+                                                                        this.open_reply_composer(
+                                                                            false, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(tr(
+                                                                lang, "Forward", "转发",
+                                                            ))
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = sw_fwd.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.select_virtual_message_by_id(
+                                                                            &mid3, &aid3, false,
+                                                                            true, cx,
+                                                                        );
+                                                                        this.open_forward_composer(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new(if unread_ctx {
+                                                                tr(lang, "Mark Read", "标为已读")
+                                                            } else {
+                                                                tr(
+                                                                    lang,
+                                                                    "Mark Unread",
+                                                                    "标为未读",
+                                                                )
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = sw_read.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        let next_u = !unread_ctx;
+                                                                        let _ = this
+                                                                            .vault
+                                                                            .set_message_read_state(
+                                                                                &aid4, &mid4,
+                                                                                next_u,
+                                                                            );
+                                                                        this.vlist.patch_row_flags(
+                                                                            &mid4,
+                                                                            Some(next_u),
+                                                                            None,
+                                                                        );
+                                                                        this.reload_messages_from_vault(cx);
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(if starred_ctx {
+                                                                tr(lang, "Unstar", "取消星标")
+                                                            } else {
+                                                                tr(lang, "Star", "加星标")
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = sw_star.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        let next_s = !starred_ctx;
+                                                                        let _ = this
+                                                                            .vault
+                                                                            .queue_local_flag_mutation(
+                                                                                &aid5,
+                                                                                &mid5,
+                                                                                PendingActionKind::SetStarred,
+                                                                                next_s,
+                                                                            );
+                                                                        this.vlist.patch_row_flags(
+                                                                            &mid5,
+                                                                            None,
+                                                                            Some(next_s),
+                                                                        );
+                                                                        this.reload_messages_from_vault(cx);
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new(tr(
+                                                                lang, "Archive", "归档",
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = sw_arc.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.select_virtual_message_by_id(
+                                                                            &mid6, &aid6, false,
+                                                                            true, cx,
+                                                                        );
+                                                                        this.trigger_move_with_undo(
+                                                                            "archive", "Archived",
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(tr(
+                                                                lang, "Delete", "删除",
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = sw_del.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.select_virtual_message_by_id(
+                                                                            &mid7, &aid7, false,
+                                                                            true, cx,
+                                                                        );
+                                                                        this.trigger_move_with_undo(
+                                                                            "trash", "Deleted", cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                    })
+                                                    .child(render_message_row_with_decor(
+                                                        &palette,
+                                                        &row_vm,
+                                                        shell.density,
+                                                        is_sel,
+                                                        is_multi,
+                                                        0,
+                                                        badge,
+                                                        Some(MessageRowDecor {
+                                                            starred: starred_ctx,
+                                                            tags: &row_tags,
+                                                            account_label: acct_label,
+                                                            account_color_idx: acct_color_idx,
+                                                        }),
+                                                    ))
+                                                    .into_any_element(),
+                                            );
+                                        }
+                                        out
+                                    })
+                                },
+                            )
+                            .h_full()
+                            .w_full()
+                            .track_scroll(&self.ulist_scroll_handle),
+                        )
+                        .child(gpui_component::scroll::Scrollbar::vertical(
+                            &self.ulist_scroll_handle,
+                        ))
+                    })
+                    .when(!use_uniform_vlist && !display_rc.is_empty(), |d| {
                         let shell_weak_rows = cx.entity().downgrade();
                         d.child(
                             v_virtual_list(
@@ -1192,6 +1587,7 @@ impl TmailShell {
                                                                                     &mid4,
                                                                                     !unread_ctx,
                                                                                 );
+                                                                            this.vlist.patch_row_flags(&mid4, Some(!unread_ctx), None);
                                                                             this.reload_messages_from_vault(cx);
                                                                             cx.notify();
                                                                         },
@@ -1218,6 +1614,7 @@ impl TmailShell {
                                                                                     PendingActionKind::SetStarred,
                                                                                     !starred_ctx,
                                                                                 );
+                                                                            this.vlist.patch_row_flags(&mid5, None, Some(!starred_ctx));
                                                                             this.reload_messages_from_vault(cx);
                                                                             cx.notify();
                                                                         },
@@ -1288,15 +1685,150 @@ impl TmailShell {
                     }),
             )
             .when(
-                self.active_account_id
-                    .as_ref()
-                    .is_some_and(|id| self.configured_endpoint_accounts.contains(id))
-                    || self
-                        .folders
-                        .iter()
-                        .find(|f| f.id == self.active_folder_id)
-                        .is_some_and(|f| self.configured_endpoint_accounts.contains(&f.account_id)),
+                {
+                    let scoped_acct = self.active_account_id.as_deref().or_else(|| {
+                        self.folders
+                            .iter()
+                            .find(|f| f.id == self.active_folder_id)
+                            .map(|f| f.account_id.as_str())
+                    });
+                    let has_any_active_bulk = self.bulk_sync_snap.per_account.values().any(|p| {
+                        matches!(
+                            p.status,
+                            BulkSyncRunStatus::Running | BulkSyncRunStatus::ThrottledBackoff
+                        )
+                    });
+                    scoped_acct.is_some_and(|id| self.configured_endpoint_accounts.contains(id))
+                        || (scoped_acct.is_none() && has_any_active_bulk)
+                },
                 |d| {
+                    let scoped_acct = self.active_account_id.as_deref().or_else(|| {
+                        self.folders
+                            .iter()
+                            .find(|f| f.id == self.active_folder_id)
+                            .map(|f| f.account_id.as_str())
+                    });
+                    let mut active_accounts_progs: Vec<&mail_app_host::storage_bridge::AccountBulkSyncProgress> =
+                        self.bulk_sync_snap
+                            .per_account
+                            .values()
+                            .filter(|p| {
+                                matches!(
+                                    p.status,
+                                    BulkSyncRunStatus::Running | BulkSyncRunStatus::ThrottledBackoff
+                                )
+                            })
+                            .collect();
+                    active_accounts_progs.sort_by(|a, b| a.account_id.cmp(&b.account_id));
+                    let active_bulk_count = active_accounts_progs.len();
+                    let scoped_prog =
+                        scoped_acct.and_then(|aid| self.bulk_sync_snap.per_account.get(aid));
+                    let active_prog = match scoped_acct {
+                        Some(_) => scoped_prog.filter(|p| {
+                            matches!(
+                                p.status,
+                                BulkSyncRunStatus::Running | BulkSyncRunStatus::ThrottledBackoff
+                            )
+                        }),
+                        None => active_accounts_progs.first().copied(),
+                    };
+                    let is_bulk_active = active_prog.is_some();
+                    let (pct, status_line) = if let Some(prog) = active_prog {
+                        let folder_lbl = if prog.active_folder_label.is_empty() {
+                            tr(lang, "Mailbox", "邮箱")
+                        } else {
+                            prog.active_folder_label.as_str()
+                        };
+                        let acct_prefix = if scoped_acct.is_none() {
+                            let acct_lbl = self
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == prog.account_id)
+                                .map(|a| {
+                                    if a.label.trim().is_empty() {
+                                        a.email.as_str()
+                                    } else {
+                                        a.label.as_str()
+                                    }
+                                })
+                                .unwrap_or(prog.account_id.as_str());
+                            if active_bulk_count > 1 {
+                                if lang.is_zh() {
+                                    format!("[{acct_lbl} · {active_bulk_count} 账户] ")
+                                } else {
+                                    format!("[{acct_lbl} · {active_bulk_count} accts] ")
+                                }
+                            } else {
+                                format!("[{acct_lbl}] ")
+                            }
+                        } else {
+                            String::new()
+                        };
+                        if prog.headers_complete {
+                            let body_total = prog.synced_headers.max(prog.synced_bodies).max(1);
+                            let p_val = ((prog.synced_bodies as f32 / body_total as f32) * 100.0)
+                                .clamp(0.0, 100.0);
+                            let p_lbl = p_val.round() as u32;
+                            let txt = if prog.status == BulkSyncRunStatus::ThrottledBackoff {
+                                if lang.is_zh() {
+                                    format!(
+                                        "{acct_prefix}{folder_lbl} 正文归档 {} / {} ({p_lbl}%) · 退避重试中…",
+                                        prog.synced_bodies, body_total
+                                    )
+                                } else {
+                                    format!(
+                                        "{acct_prefix}{folder_lbl} Bodies {} / {} ({p_lbl}%) · Backing off…",
+                                        prog.synced_bodies, body_total
+                                    )
+                                }
+                            } else if lang.is_zh() {
+                                format!(
+                                    "{acct_prefix}{folder_lbl} 正文归档 {} / {} ({p_lbl}%) · {}/秒",
+                                    prog.synced_bodies, body_total, prog.rate_msgs_per_sec
+                                )
+                            } else {
+                                format!(
+                                    "{acct_prefix}{folder_lbl} Bodies {} / {} ({p_lbl}%) · {}/s",
+                                    prog.synced_bodies, body_total, prog.rate_msgs_per_sec
+                                )
+                            };
+                            (p_val, txt)
+                        } else {
+                            let p_val = if prog.remote_exists > 0 {
+                                ((prog.synced_headers as f32 / prog.remote_exists as f32) * 100.0)
+                                    .clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            let p_lbl = p_val.round() as u32;
+                            let txt = if prog.status == BulkSyncRunStatus::ThrottledBackoff {
+                                if lang.is_zh() {
+                                    format!(
+                                        "{acct_prefix}{folder_lbl} 邮件头 {} / {} ({p_lbl}%) · 退避重试中…",
+                                        prog.synced_headers, prog.remote_exists
+                                    )
+                                } else {
+                                    format!(
+                                        "{acct_prefix}{folder_lbl} Headers {} / {} ({p_lbl}%) · Backing off…",
+                                        prog.synced_headers, prog.remote_exists
+                                    )
+                                }
+                            } else if lang.is_zh() {
+                                format!(
+                                    "{acct_prefix}{folder_lbl} 邮件头 {} / {} ({p_lbl}%) · {}/秒",
+                                    prog.synced_headers, prog.remote_exists, prog.rate_msgs_per_sec
+                                )
+                            } else {
+                                format!(
+                                    "{acct_prefix}{folder_lbl} Headers {} / {} ({p_lbl}%) · {}/s",
+                                    prog.synced_headers, prog.remote_exists, prog.rate_msgs_per_sec
+                                )
+                            };
+                            (p_val, txt)
+                        }
+                    } else {
+                        (0.0, String::new())
+                    };
                     d.child(
                         div()
                             .px(p.sp(10.0))
@@ -1305,41 +1837,148 @@ impl TmailShell {
                             .border_color(p.border_subtle)
                             .bg(p.chrome)
                             .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .id("btn-load-older-backfill")
-                                    .px(p.sp(10.0))
-                                    .py(p.sp(4.0))
-                                    .rounded(p.r_md)
-                                    .bg(p.subtle_fill)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .text_size(p.sp(11.0))
-                                    .text_color(if self.backfill_in_flight {
-                                        p.accent
-                                    } else {
-                                        p.text_primary
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_backfill_older(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(if self.backfill_in_flight {
-                                        tr(
-                                            lang,
-                                            "Loading older headers...",
-                                            "正在加载更早的邮件头...",
+                            .flex_col()
+                            .gap(p.sp(5.0))
+                            .when(is_bulk_active, |b| {
+                                b.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(p.sp(6.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(p.sp(3.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(p.sp(10.5))
+                                                        .text_color(p.text_secondary)
+                                                        .truncate()
+                                                        .child(status_line),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(p.sp(4.0))
+                                                        .rounded(p.r_sm)
+                                                        .bg(p.subtle_fill)
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(gpui::relative(pct / 100.0))
+                                                                .bg(p.accent),
+                                                        ),
+                                                ),
                                         )
-                                    } else {
-                                        tr(
-                                            lang,
-                                            "Load Older Messages (+200)",
-                                            "加载更早邮件（+200）",
+                                        .child(
+                                            div()
+                                                .id("btn-bulk-sync-pause")
+                                                .px(p.sp(8.0))
+                                                .py(p.sp(3.0))
+                                                .rounded(p.r_sm)
+                                                .bg(p.subtle_fill)
+                                                .border_1()
+                                                .border_color(p.border_subtle)
+                                                .text_size(p.sp(10.5))
+                                                .text_color(p.text_primary)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pause_bulk_sync_now(cx);
+                                                }))
+                                                .child(tr(lang, "Pause", "暂停")),
+                                        ),
+                                )
+                            })
+                            .when(!is_bulk_active && scoped_acct.is_some(), |b| {
+                                b.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(p.sp(6.0))
+                                        .child(
+                                            div()
+                                                .id("btn-load-older-backfill")
+                                                .px(p.sp(10.0))
+                                                .py(p.sp(4.0))
+                                                .rounded(p.r_md)
+                                                .bg(p.subtle_fill)
+                                                .border_1()
+                                                .border_color(p.border_subtle)
+                                                .text_size(p.sp(11.0))
+                                                .text_color(if self.backfill_in_flight {
+                                                    p.accent
+                                                } else {
+                                                    p.text_primary
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trigger_backfill_older(cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(if self.backfill_in_flight {
+                                                    tr(
+                                                        lang,
+                                                        "Loading older...",
+                                                        "加载更早邮件中...",
+                                                    )
+                                                } else {
+                                                    tr(
+                                                        lang,
+                                                        "Load Older (+200)",
+                                                        "加载更早（+200）",
+                                                    )
+                                                }),
                                         )
+                                        .child(
+                                            div()
+                                                .id("btn-bulk-sync-start")
+                                                .px(p.sp(10.0))
+                                                .py(p.sp(4.0))
+                                                .rounded(p.r_md)
+                                                .bg(p.selected)
+                                                .border_1()
+                                                .border_color(p.accent)
+                                                .text_size(p.sp(11.0))
+                                                .text_color(p.accent)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_or_resume_bulk_sync_for_active(
+                                                        true, cx,
+                                                    );
+                                                }))
+                                                .child(if scoped_prog.is_some_and(|p| p.status == BulkSyncRunStatus::Paused) {
+                                                    tr(lang, "Resume Full Sync", "继续全量同步")
+                                                } else if scoped_prog.is_some_and(|p| p.status == BulkSyncRunStatus::Error) {
+                                                    tr(lang, "Retry Full Sync", "重试全量同步")
+                                                } else {
+                                                    tr(lang, "Full Sync", "全量同步")
+                                                }),
+                                        ),
+                                )
+                                .when(
+                                    scoped_prog.is_some_and(|p| {
+                                        p.status == BulkSyncRunStatus::Error && p.message.is_some()
                                     }),
-                            ),
+                                    |b2| {
+                                        let err = scoped_prog
+                                            .and_then(|p| p.message.clone())
+                                            .unwrap_or_default();
+                                        b2.child(
+                                            div()
+                                                .text_size(p.sp(10.0))
+                                                .text_color(p.status_danger)
+                                                .truncate()
+                                                .child(err),
+                                        )
+                                    },
+                                )
+                            }),
                     )
                 },
             )

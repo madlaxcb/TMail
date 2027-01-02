@@ -286,6 +286,80 @@ pub fn sanitize_css_stylesheet_with_map(
     sanitize_css_stylesheet_depth(raw, dark_mode_adapt, url_map, 0)
 }
 
+fn emit_prelude_token<'i>(
+    token: &Token<'i>,
+    parser: &mut Parser<'i>,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), ()> {
+    if depth > MAX_CSS_DEPTH || out.len() > 512 {
+        return Err(());
+    }
+    match token {
+        Token::Comment(_) => Ok(()),
+        Token::ParenthesisBlock => {
+            out.push('(');
+            parser
+                .parse_nested_block(|nested| {
+                    while let Ok(inner) = nested.next_including_whitespace_and_comments().cloned() {
+                        emit_prelude_token(&inner, nested, depth + 1, out)
+                            .map_err(|()| ParseError::<()>::custom(()))?;
+                    }
+                    Ok::<(), ParseError<()>>(())
+                })
+                .map_err(|_| ())?;
+            out.push(')');
+            Ok(())
+        }
+        Token::SquareBracketBlock => {
+            out.push('[');
+            parser
+                .parse_nested_block(|nested| {
+                    while let Ok(inner) = nested.next_including_whitespace_and_comments().cloned() {
+                        emit_prelude_token(&inner, nested, depth + 1, out)
+                            .map_err(|()| ParseError::<()>::custom(()))?;
+                    }
+                    Ok::<(), ParseError<()>>(())
+                })
+                .map_err(|_| ())?;
+            out.push(']');
+            Ok(())
+        }
+        Token::Function(name) => {
+            let fn_name = name.as_ref();
+            if fn_name.eq_ignore_ascii_case("url")
+                || fn_name.eq_ignore_ascii_case("expression")
+                || fn_name.eq_ignore_ascii_case("image-set")
+                || fn_name.eq_ignore_ascii_case("-webkit-image-set")
+            {
+                return Err(());
+            }
+            out.push_str(fn_name);
+            out.push('(');
+            parser
+                .parse_nested_block(|nested| {
+                    while let Ok(inner) = nested.next_including_whitespace_and_comments().cloned() {
+                        emit_prelude_token(&inner, nested, depth + 1, out)
+                            .map_err(|()| ParseError::<()>::custom(()))?;
+                    }
+                    Ok::<(), ParseError<()>>(())
+                })
+                .map_err(|_| ())?;
+            out.push(')');
+            Ok(())
+        }
+        Token::UnquotedUrl(_)
+        | Token::BadUrl(_)
+        | Token::BadString(_)
+        | Token::CurlyBracketBlock
+        | Token::Semicolon => Err(()),
+        _ => {
+            out.push_str(&token.to_css_string());
+            Ok(())
+        }
+    }
+}
+
 fn sanitize_css_stylesheet_depth(
     raw: &str,
     dark_mode_adapt: bool,
@@ -311,11 +385,12 @@ fn sanitize_css_stylesheet_depth(
                 let kw_lower = kw.to_ascii_lowercase();
                 let is_media = kw_lower == "media";
                 let mut header = String::new();
+                let mut header_ok = true;
                 while let Ok(t) = parser.next_including_whitespace_and_comments().cloned() {
                     match t {
                         Token::Semicolon => break,
                         Token::CurlyBracketBlock => {
-                            if is_media && depth + 1 < MAX_CSS_DEPTH {
+                            if is_media && header_ok && depth + 1 < MAX_CSS_DEPTH {
                                 let inner_ok = parser.parse_nested_block(|nested| {
                                     let mut inner_buf = String::new();
                                     let rest_start = nested.position();
@@ -342,13 +417,23 @@ fn sanitize_css_stylesheet_depth(
                             }
                             break;
                         }
-                        _ => header.push_str(&t.to_css_string()),
+                        _ => {
+                            if is_media && header_ok {
+                                if emit_prelude_token(&t, &mut parser, depth + 1, &mut header)
+                                    .is_err()
+                                {
+                                    header_ok = false;
+                                }
+                            }
+                        }
                     }
                 }
             }
             _ => {
                 // Qualified rule: scan up to `{` then sanitize declaration block.
-                let mut selector_part = token.to_css_string();
+                let mut selector_part = String::new();
+                let mut selector_ok =
+                    emit_prelude_token(&token, &mut parser, depth + 1, &mut selector_part).is_ok();
                 let mut found_block = false;
                 while let Ok(t) = parser.next_including_whitespace_and_comments().cloned() {
                     match t {
@@ -357,7 +442,19 @@ fn sanitize_css_stylesheet_depth(
                             break;
                         }
                         Token::Semicolon => break,
-                        _ => selector_part.push_str(&t.to_css_string()),
+                        _ => {
+                            if selector_ok
+                                && emit_prelude_token(
+                                    &t,
+                                    &mut parser,
+                                    depth + 1,
+                                    &mut selector_part,
+                                )
+                                .is_err()
+                            {
+                                selector_ok = false;
+                            }
+                        }
                     }
                 }
                 if !found_block {
@@ -373,6 +470,9 @@ fn sanitize_css_stylesheet_depth(
                         )
                     })
                     .unwrap_or_default();
+                if !selector_ok {
+                    continue;
+                }
                 let clean_decls = sanitize_inline_style_with_map(&body, dark_mode_adapt, url_map);
                 if !clean_decls.is_empty() && is_safe_selector_text(&selector_part) {
                     out.push_str(selector_part.trim());
@@ -453,5 +553,40 @@ mod tests {
             !out.contains("color: red"),
             "deep @media nesting past MAX_CSS_DEPTH should be dropped"
         );
+    }
+
+    #[test]
+    fn preserves_media_queries_attribute_selectors_and_functional_pseudos() {
+        let raw = r#"
+            @media only screen and (max-width: 620px) {
+                table[class="body"] .container { width: 100%; }
+                td:not(.keep) { padding: 4px; }
+            }
+            @media (min-width: 480px) {
+                .desktop-card { display: block; color: rgb(20, 30, 40); }
+            }
+            @media (background: url(https://evil.test/x)) {
+                p { color: red; }
+            }
+        "#;
+        let out = sanitize_css_stylesheet(raw);
+        assert!(
+            out.contains("(max-width: 620px)"),
+            "expected preserved media condition, got: {out}"
+        );
+        assert!(
+            out.contains("(min-width: 480px)"),
+            "expected preserved min-width condition, got: {out}"
+        );
+        assert!(
+            out.contains(r#"table[class="body"] .container"#),
+            "expected preserved attribute selector, got: {out}"
+        );
+        assert!(
+            out.contains("td:not(.keep)"),
+            "expected preserved :not() selector, got: {out}"
+        );
+        assert!(!out.contains("evil.test"), "url() inside @media must be rejected");
+        assert!(!out.contains("color: red"), "malicious @media block must be dropped");
     }
 }

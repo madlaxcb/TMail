@@ -368,7 +368,7 @@ fn send_item_via_smtp(
             access_token,
         },
     };
-    let bytes_sent = SmtpClient::connect_and_send(
+    let send_res = SmtpClient::connect_and_send_detailed(
         connector,
         SmtpSendRequest {
             host: &endpoint.smtp_host,
@@ -380,17 +380,33 @@ fn send_item_via_smtp(
             recipients: &recipients,
             raw_eml,
         },
-    )?;
-    db.record_ledger_entry(&OutboundLedgerEntry {
-        id: 0,
-        timestamp_ms: now_ms,
-        category: EgressCategory::MailTransport,
-        target_host: endpoint.smtp_host,
-        reason: format!("SMTP submit {}", item.smtp_message_id),
-        bytes_sent,
-        allowed: true,
-    })?;
-    Ok(())
+    );
+    match send_res {
+        Ok(bytes_sent) => {
+            db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.smtp_host,
+                reason: format!("SMTP submit {}", item.smtp_message_id),
+                bytes_sent,
+                allowed: true,
+            })?;
+            Ok(())
+        }
+        Err((bytes_sent, err)) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.smtp_host,
+                reason: format!("SMTP submit failed {}: {err}", item.smtp_message_id),
+                bytes_sent,
+                allowed: false,
+            });
+            Err(err)
+        }
+    }
 }
 
 fn append_item_to_sent(
@@ -414,17 +430,33 @@ fn append_item_to_sent(
             .map(|f| f.remote_name)
             .unwrap_or_else(|| "Sent".to_owned())
     };
-    client.append_message(&sent_mailbox, "\\Seen", raw_eml)?;
+    let append_res = client.append_message(&sent_mailbox, "\\Seen", raw_eml);
     let bytes_sent = client.bytes_sent;
     client.logout();
-    db.record_ledger_entry(&OutboundLedgerEntry {
-        id: 0,
-        timestamp_ms: now_ms,
-        category: EgressCategory::MailTransport,
-        target_host: endpoint.imap_host,
-        reason: format!("IMAP APPEND Sent {}", item.smtp_message_id),
-        bytes_sent,
-        allowed: true,
-    })?;
-    Ok(())
+    match append_res {
+        Ok(()) => {
+            db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("IMAP APPEND Sent {}", item.smtp_message_id),
+                bytes_sent,
+                allowed: true,
+            })?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("IMAP APPEND Sent failed {}: {err}", item.smtp_message_id),
+                bytes_sent,
+                allowed: false,
+            });
+            Err(err)
+        }
+    }
 }

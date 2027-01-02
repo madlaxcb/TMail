@@ -196,8 +196,8 @@ impl TmailShell {
                                 "{} · {}",
                                 tr(
                                     lang,
-                                    "Network Egress Audit Ledger (5-Category Whitelist)",
-                                    "网络外联审计账本（5 类白名单）",
+                                    "Network Egress Audit Ledger (7-Category Whitelist)",
+                                    "网络外联审计账本（7 类白名单）",
                                 ),
                                 self.vault.posture.detail
                             )),
@@ -219,6 +219,7 @@ impl TmailShell {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let _ = this.vault.clear_outbound_ledger();
                                         this.ledger_entries.clear();
+                                        this.ledger_total_count = 0;
                                         cx.notify();
                                     }))
                                     .child(tr(lang, "Clear", "清空")),
@@ -254,8 +255,16 @@ impl TmailShell {
                     )),
             );
         } else {
-            for entry in &self.ledger_entries {
-                drawer = drawer.child(
+            let mut list_box = div()
+                .id("ledger-popover-scroll-list")
+                .max_h(p.sp(320.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.ledger_popover_scroll)
+                .flex()
+                .flex_col()
+                .gap(p.sp(4.0));
+            for entry in self.ledger_entries.iter().take(30) {
+                list_box = list_box.child(
                     div()
                         .text_size(p.sp(11.5))
                         .text_color(p.text_secondary)
@@ -278,6 +287,7 @@ impl TmailShell {
                         }),
                 );
             }
+            drawer = drawer.child(list_box);
         }
         let queued = self.vault.list_outbound_queue(None, 10).unwrap_or_default();
         let has_retryable_outbound = queued.iter().any(|q| {
@@ -408,15 +418,16 @@ impl TmailShell {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_ledger_popover = false;
+                            this.refresh_outbound_ledger();
                             this.security_center.active_tab = SecurityCenterTab::Ledger;
                             this.active_tab = ActiveTab::SecurityCenter;
                             cx.notify();
                         }))
-                        .child(tr(
-                            lang,
-                            "Security Center › Outbound Ledger ->",
-                            "安全中心 › 外联账本 ->",
-                        )),
+                        .child(if lang.is_zh() {
+                            format!("安全中心 › 查看全部（共 {} 条）->", self.ledger_total_count)
+                        } else {
+                            format!("Security Center › View All ({}) ->", self.ledger_total_count)
+                        }),
                 ),
         );
         drawer

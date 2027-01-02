@@ -143,9 +143,22 @@ impl SmtpClient {
         connector: &StrictTlsConnector,
         req: SmtpSendRequest<'_>,
     ) -> Result<u64, String> {
-        let mut client = Self::connect(connector, req.host, req.port, req.tls_mode, req.timeout)?;
-        client.authenticate(req.creds)?;
-        client.send_message(req.from, req.recipients, req.raw_eml)?;
+        Self::connect_and_send_detailed(connector, req).map_err(|(_, e)| e)
+    }
+
+    /// Connects, authenticates, and submits over SMTP; returns `(bytes_sent, err)` on failure
+    /// so the outbound audit ledger records every real packet even when auth or DATA fails.
+    pub fn connect_and_send_detailed(
+        connector: &StrictTlsConnector,
+        req: SmtpSendRequest<'_>,
+    ) -> Result<u64, (u64, String)> {
+        let mut client = Self::connect_with_bytes(connector, req.host, req.port, req.tls_mode, req.timeout)?;
+        if let Err(err) = client.authenticate(req.creds) {
+            return Err((client.bytes_sent, err));
+        }
+        if let Err(err) = client.send_message(req.from, req.recipients, req.raw_eml) {
+            return Err((client.bytes_sent, err));
+        }
         client.quit();
         Ok(client.bytes_sent)
     }
@@ -157,39 +170,57 @@ impl SmtpClient {
         tls_mode: TlsMode,
         timeout: Duration,
     ) -> Result<Self, String> {
+        Self::connect_with_bytes(connector, host, port, tls_mode, timeout).map_err(|(_, e)| e)
+    }
+
+    fn connect_with_bytes(
+        connector: &StrictTlsConnector,
+        host: &str,
+        port: u16,
+        tls_mode: TlsMode,
+        timeout: Duration,
+    ) -> Result<Self, (u64, String)> {
         let mut bytes_sent = 0u64;
         let stream = match tls_mode {
             TlsMode::ImplicitTls => {
-                let tls = connector.connect_implicit_tls(host, port, timeout)?;
+                let tls = connector
+                    .connect_implicit_tls(host, port, timeout)
+                    .map_err(|e| (0, e))?;
                 let mut reader = BufReader::new(tls);
-                let greet = read_smtp_reply(&mut reader)?;
+                let greet = read_smtp_reply(&mut reader).map_err(|e| (0, e))?;
                 if greet.code != 220 {
-                    return Err(format!("SMTP greeting rejected: {} {:?}", greet.code, greet.lines));
+                    return Err((
+                        0,
+                        format!("SMTP greeting rejected: {} {:?}", greet.code, greet.lines),
+                    ));
                 }
                 reader
             }
             TlsMode::StartTls => {
-                let tcp = connect_tcp_with_timeout(host, port, timeout)?;
+                let tcp = connect_tcp_with_timeout(host, port, timeout).map_err(|e| (0, e))?;
                 let mut reader = BufReader::new(tcp);
-                let greet = read_smtp_reply(&mut reader)?;
+                let greet = read_smtp_reply(&mut reader).map_err(|e| (0, e))?;
                 if greet.code != 220 {
-                    return Err(format!("SMTP greeting rejected: {}", greet.code));
+                    return Err((0, format!("SMTP greeting rejected: {}", greet.code)));
                 }
                 let ehlo = b"EHLO tmail.local\r\n";
                 reader
                     .get_mut()
                     .write_all(ehlo)
                     .and_then(|_| reader.get_mut().flush())
-                    .map_err(|e| format!("SMTP EHLO write failed: {e}"))?;
+                    .map_err(|e| (bytes_sent, format!("SMTP EHLO write failed: {e}")))?;
                 bytes_sent += ehlo.len() as u64;
-                let ehlo_reply = read_smtp_reply(&mut reader)?;
+                let ehlo_reply = read_smtp_reply(&mut reader).map_err(|e| (bytes_sent, e))?;
                 let has_starttls = ehlo_reply
                     .lines
                     .iter()
                     .any(|l| l.trim().eq_ignore_ascii_case("STARTTLS"));
                 if !has_starttls {
-                    return Err(format!(
-                        "SMTP server `{host}:{port}` did not advertise STARTTLS (refusing cleartext)"
+                    return Err((
+                        bytes_sent,
+                        format!(
+                            "SMTP server `{host}:{port}` did not advertise STARTTLS (refusing cleartext)"
+                        ),
                     ));
                 }
                 let stls = b"STARTTLS\r\n";
@@ -197,14 +228,19 @@ impl SmtpClient {
                     .get_mut()
                     .write_all(stls)
                     .and_then(|_| reader.get_mut().flush())
-                    .map_err(|e| format!("SMTP STARTTLS write failed: {e}"))?;
+                    .map_err(|e| (bytes_sent, format!("SMTP STARTTLS write failed: {e}")))?;
                 bytes_sent += stls.len() as u64;
-                let stls_reply = read_smtp_reply(&mut reader)?;
+                let stls_reply = read_smtp_reply(&mut reader).map_err(|e| (bytes_sent, e))?;
                 if stls_reply.code != 220 {
-                    return Err(format!("SMTP STARTTLS rejected: {}", stls_reply.code));
+                    return Err((
+                        bytes_sent,
+                        format!("SMTP STARTTLS rejected: {}", stls_reply.code),
+                    ));
                 }
                 let tcp_back: TcpStream = reader.into_inner();
-                let tls = connector.upgrade_starttls(tcp_back, host, timeout)?;
+                let tls = connector
+                    .upgrade_starttls(tcp_back, host, timeout)
+                    .map_err(|e| (bytes_sent, e))?;
                 BufReader::new(tls)
             }
         };
@@ -214,7 +250,9 @@ impl SmtpClient {
             bytes_sent,
             extensions: Vec::new(),
         };
-        let reply = client.command("EHLO tmail.local", &[250])?;
+        let reply = client
+            .command("EHLO tmail.local", &[250])
+            .map_err(|e| (client.bytes_sent, e))?;
         client.extensions = reply
             .lines
             .into_iter()

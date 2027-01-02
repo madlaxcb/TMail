@@ -311,6 +311,114 @@ fn default_true() -> bool {
     true
 }
 
+fn default_remote_image_cache_max_mib() -> u32 {
+    128
+}
+
+fn default_full_sync_throttle_ms() -> u16 {
+    120
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FullSyncBodyPolicy {
+    #[default]
+    HeadersOnly,
+    RecentBodiesDays(u32),
+    AllBodies,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BulkSyncRunStatus {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+    ThrottledBackoff,
+    Completed,
+    Error,
+}
+
+impl BulkSyncRunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BulkSyncRunStatus::Idle => "Idle",
+            BulkSyncRunStatus::Running => "Running",
+            BulkSyncRunStatus::Paused => "Paused",
+            BulkSyncRunStatus::ThrottledBackoff => "ThrottledBackoff",
+            BulkSyncRunStatus::Completed => "Completed",
+            BulkSyncRunStatus::Error => "Error",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "Running" => BulkSyncRunStatus::Running,
+            "Paused" => BulkSyncRunStatus::Paused,
+            "ThrottledBackoff" => BulkSyncRunStatus::ThrottledBackoff,
+            "Completed" => BulkSyncRunStatus::Completed,
+            "Error" => BulkSyncRunStatus::Error,
+            _ => BulkSyncRunStatus::Idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSyncStateRecord {
+    pub folder_id: String,
+    pub account_id: String,
+    pub uid_validity: u32,
+    pub remote_exists: u32,
+    pub synced_headers: u32,
+    pub synced_bodies: u32,
+    pub lowest_synced_uid: Option<u32>,
+    pub last_seq_hint: Option<u32>,
+    pub headers_complete: bool,
+    pub bodies_complete: bool,
+    pub status: BulkSyncRunStatus,
+    pub last_error: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Lightweight row projection for O(1) virtual scrolling across 100k-500k+ messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageListItem {
+    pub id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    pub uid: Option<u32>,
+    pub thread_id: String,
+    pub thread_count: u32,
+    pub subject: String,
+    pub sender_name: String,
+    pub sender_address: String,
+    pub date_epoch_ms: i64,
+    pub time_label: String,
+    pub date_group: String,
+    pub preview: String,
+    pub tags_json: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachments: bool,
+    pub phishing_warning: bool,
+    pub has_raw_blob: bool,
+}
+
+/// Filter specification shared between SQL deferred-join pagination and virtual list state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct MessageListQuerySpec {
+    pub account_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub search_query: String,
+    pub filter_unread: bool,
+    pub filter_starred: bool,
+    pub filter_attachments: bool,
+    pub filter_security: bool,
+    pub active_tag: Option<String>,
+    pub sender_domains: Vec<String>,
+    pub server_uid_filter: Option<Vec<u32>>,
+    pub group_by_thread: bool,
+}
+
 fn default_sidebar_width_px() -> u16 {
     248
 }
@@ -719,6 +827,18 @@ pub struct AppSettingsRecord {
     pub use_system_titlebar: bool,
     #[serde(default)]
     pub extract_verification_codes: bool,
+    #[serde(default = "default_true")]
+    pub cache_loaded_remote_images: bool,
+    #[serde(default = "default_remote_image_cache_max_mib")]
+    pub remote_image_cache_max_mib: u32,
+    #[serde(default)]
+    pub full_background_sync: bool,
+    #[serde(default)]
+    pub full_sync_body_policy: FullSyncBodyPolicy,
+    #[serde(default)]
+    pub full_sync_include_spam_trash: bool,
+    #[serde(default = "default_full_sync_throttle_ms")]
+    pub full_sync_throttle_ms: u16,
     #[serde(default)]
     pub language: UiLanguage,
     /// Optional explicit path to a local CLI AV scanner (e.g. third-party scanner or clamscan).
@@ -772,6 +892,12 @@ impl Default for AppSettingsRecord {
             window_maximized: false,
             use_system_titlebar: false,
             extract_verification_codes: false,
+            cache_loaded_remote_images: true,
+            remote_image_cache_max_mib: default_remote_image_cache_max_mib(),
+            full_background_sync: false,
+            full_sync_body_policy: FullSyncBodyPolicy::HeadersOnly,
+            full_sync_include_spam_trash: false,
+            full_sync_throttle_ms: default_full_sync_throttle_ms(),
             language: UiLanguage::En,
             custom_av_cli_path: None,
             proxy: ProxyConfig::default(),

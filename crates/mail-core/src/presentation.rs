@@ -208,6 +208,7 @@ pub const fn egress_category_label(lang: UiLanguage, cat: EgressCategory) -> &'s
         EgressCategory::ManualDkimDns => tr(lang, "Manual DKIM", "手动 DKIM"),
         EgressCategory::ManualUpdateCheck => tr(lang, "Update Check", "检查更新"),
         EgressCategory::CloudBackup => tr(lang, "Cloud Backup", "云端备份"),
+        EgressCategory::DnsAndProxy => tr(lang, "DNS & Proxy", "DNS 与代理"),
     }
 }
 

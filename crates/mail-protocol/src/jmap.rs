@@ -77,6 +77,12 @@ pub struct JmapSyncReport {
     pub next_email_state: Option<String>,
 }
 
+struct JmapHttpErr {
+    host: String,
+    bytes_sent: u64,
+    message: String,
+}
+
 fn jmap_https_request(
     connector: &StrictTlsConnector,
     method: &str,
@@ -84,7 +90,7 @@ fn jmap_https_request(
     auth: &JmapAuth,
     json_body: Option<&[u8]>,
     timeout: Duration,
-) -> Result<(u16, Vec<u8>, u64, String), String> {
+) -> Result<(u16, Vec<u8>, u64, String), JmapHttpErr> {
     jmap_https_request_with_type(
         connector,
         method,
@@ -104,15 +110,27 @@ fn jmap_https_request_with_type(
     content_type: &str,
     body_bytes: Option<&[u8]>,
     timeout: Duration,
-) -> Result<(u16, Vec<u8>, u64, String), String> {
-    let url = Url::parse(target_url.trim()).map_err(|e| format!("invalid JMAP URL: {e}"))?;
-    if !url.scheme().eq_ignore_ascii_case("https") {
-        return Err("JMAP requires HTTPS over StrictTlsConnector (cleartext refused)".to_owned());
-    }
+) -> Result<(u16, Vec<u8>, u64, String), JmapHttpErr> {
+    let url = Url::parse(target_url.trim()).map_err(|e| JmapHttpErr {
+        host: "invalid-jmap-url".to_owned(),
+        bytes_sent: 0,
+        message: format!("invalid JMAP URL: {e}"),
+    })?;
     let host = url
         .host_str()
-        .ok_or_else(|| "JMAP URL missing host".to_owned())?
+        .ok_or_else(|| JmapHttpErr {
+            host: "invalid-jmap-url".to_owned(),
+            bytes_sent: 0,
+            message: "JMAP URL missing host".to_owned(),
+        })?
         .to_owned();
+    if !url.scheme().eq_ignore_ascii_case("https") {
+        return Err(JmapHttpErr {
+            host,
+            bytes_sent: 0,
+            message: "JMAP requires HTTPS over StrictTlsConnector (cleartext refused)".to_owned(),
+        });
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let mut path = url.path().to_owned();
     if path.is_empty() {
@@ -142,21 +160,48 @@ fn jmap_https_request_with_type(
         req.push_str("\r\n");
     }
 
-    let mut tls = connector.connect_implicit_tls(&host, port, timeout)?;
-    tls.write_all(req.as_bytes())
-        .map_err(|e| format!("write JMAP HTTP headers failed: {e}"))?;
-    if let Some(body) = body_bytes {
-        tls.write_all(body)
-            .map_err(|e| format!("write JMAP HTTP body failed: {e}"))?;
+    let mut tls = connector
+        .connect_implicit_tls(&host, port, timeout)
+        .map_err(|message| JmapHttpErr {
+            host: host.clone(),
+            bytes_sent: 0,
+            message,
+        })?;
+    let mut bytes_sent = 0u64;
+    if let Err(e) = tls.write_all(req.as_bytes()) {
+        return Err(JmapHttpErr {
+            host,
+            bytes_sent,
+            message: format!("write JMAP HTTP headers failed: {e}"),
+        });
     }
-    tls.flush().map_err(|e| format!("flush JMAP HTTP failed: {e}"))?;
+    bytes_sent = bytes_sent.saturating_add(req.len() as u64);
+    if let Some(body) = body_bytes {
+        if let Err(e) = tls.write_all(body) {
+            return Err(JmapHttpErr {
+                host,
+                bytes_sent,
+                message: format!("write JMAP HTTP body failed: {e}"),
+            });
+        }
+        bytes_sent = bytes_sent.saturating_add(body.len() as u64);
+    }
+    if let Err(e) = tls.flush() {
+        return Err(JmapHttpErr {
+            host,
+            bytes_sent,
+            message: format!("flush JMAP HTTP failed: {e}"),
+        });
+    }
 
-    let sent_bytes = (req.len() + body_bytes.map_or(0, <[u8]>::len)) as u64;
     let limits = HttpReadLimits::new(MAX_JMAP_HTTP_BYTES, timeout);
-    let resp = read_http_response(&mut tls, &limits)
-        .map_err(|e| format!("read JMAP response failed: {e}"))?;
+    let resp = read_http_response(&mut tls, &limits).map_err(|e| JmapHttpErr {
+        host: host.clone(),
+        bytes_sent,
+        message: format!("read JMAP response failed: {e}"),
+    })?;
 
-    Ok((resp.status, resp.body, sent_bytes, host))
+    Ok((resp.status, resp.body, bytes_sent, host))
 }
 
 fn jmap_registrable_suffix(host: &str) -> String {
@@ -244,7 +289,21 @@ pub fn discover_jmap_session(
     now_ms: i64,
 ) -> Result<JmapSessionInfo, String> {
     let (status, body, sent_bytes, host) =
-        jmap_https_request(connector, "GET", session_url, auth, None, timeout)?;
+        match jmap_https_request(connector, "GET", session_url, auth, None, timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_ms,
+                    category: EgressCategory::MailTransport,
+                    target_host: e.host,
+                    reason: format!("JMAP Session discovery error: {}", e.message),
+                    bytes_sent: e.bytes_sent,
+                    allowed: false,
+                });
+                return Err(e.message);
+            }
+        };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,
@@ -355,14 +414,28 @@ pub fn sync_jmap_account_incremental(
     }))
     .map_err(|e| format!("encode JMAP request failed: {e}"))?;
 
-    let (status, body, sent_bytes, host) = jmap_https_request(
+    let (status, body, sent_bytes, host) = match jmap_https_request(
         connector,
         "POST",
         &ep.api_url,
         auth,
         Some(&req_body),
         timeout,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: e.host,
+                reason: format!("JMAP sync batch error: {}", e.message),
+                bytes_sent: e.bytes_sent,
+                allowed: false,
+            });
+            return Err(e.message);
+        }
+    };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,
@@ -574,7 +647,21 @@ pub fn fetch_jmap_raw_blob(
         .replace("{name}", "message.eml")
         .replace("{type}", "message%2Frfc822");
     let (status, bytes, sent_bytes, host) =
-        jmap_https_request(connector, "GET", &url, auth, None, timeout)?;
+        match jmap_https_request(connector, "GET", &url, auth, None, timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_ms,
+                    category: EgressCategory::MailTransport,
+                    target_host: e.host,
+                    reason: format!("JMAP downloadUrl blob {blob_id} error: {}", e.message),
+                    bytes_sent: e.bytes_sent,
+                    allowed: false,
+                });
+                return Err(e.message);
+            }
+        };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,
@@ -632,7 +719,7 @@ pub fn submit_jmap_raw_email(
     let up_url = ep
         .upload_url
         .replace("{accountId}", &ep.primary_account_id);
-    let (up_status, up_body, up_sent, up_host) = jmap_https_request_with_type(
+    let (up_status, up_body, up_sent, up_host) = match jmap_https_request_with_type(
         connector,
         "POST",
         &up_url,
@@ -640,7 +727,21 @@ pub fn submit_jmap_raw_email(
         "message/rfc822",
         Some(raw_eml),
         timeout,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: e.host,
+                reason: format!("JMAP uploadUrl error: {}", e.message),
+                bytes_sent: e.bytes_sent,
+                allowed: false,
+            });
+            return Err(e.message);
+        }
+    };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,
@@ -714,14 +815,28 @@ pub fn submit_jmap_raw_email(
     }))
     .map_err(|e| format!("encode JMAP submit request failed: {e}"))?;
 
-    let (api_status, api_body, api_sent, api_host) = jmap_https_request(
+    let (api_status, api_body, api_sent, api_host) = match jmap_https_request(
         connector,
         "POST",
         &ep.api_url,
         auth,
         Some(&submit_req),
         timeout,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: e.host,
+                reason: format!("JMAP EmailSubmission error: {}", e.message),
+                bytes_sent: e.bytes_sent,
+                allowed: false,
+            });
+            return Err(e.message);
+        }
+    };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,
@@ -874,14 +989,28 @@ pub fn replay_jmap_pending_actions(
     }))
     .map_err(|e| format!("encode JMAP Email/set request failed: {e}"))?;
 
-    let (status, resp_body, sent_bytes, host) = jmap_https_request(
+    let (status, resp_body, sent_bytes, host) = match jmap_https_request(
         connector,
         "POST",
         &ep.api_url,
         auth,
         Some(&body_bytes),
         timeout,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: e.host,
+                reason: format!("JMAP Email/set replay error: {}", e.message),
+                bytes_sent: e.bytes_sent,
+                allowed: false,
+            });
+            return Err(e.message);
+        }
+    };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,

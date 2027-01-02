@@ -133,20 +133,51 @@ pub(crate) struct PimShellState {
     pub _subscriptions: Vec<Subscription>,
 }
 
+/// Snapshot of PIM tables loaded asynchronously off the UI thread after first paint.
+pub(crate) struct PimHydrationSnapshot {
+    pub cal_events: Vec<CalendarEventRecord>,
+    pub tasks: Vec<TaskRecord>,
+    pub task_filter_counts: [usize; 6],
+    pub contacts: Vec<ContactRecord>,
+    pub known_contact_emails: HashSet<String>,
+}
+
+pub(crate) fn hydrate_pim_snapshot(
+    vault: &LocalMailVault,
+    tz: i64,
+    year: i32,
+    month: u32,
+) -> PimHydrationSnapshot {
+    let cal_events = vault
+        .list_calendar_events_for_month(year, month, tz)
+        .unwrap_or_default();
+    let tasks = vault.list_tasks(TaskFilter::AllOpen, tz).unwrap_or_default();
+    let task_filter_counts = compute_task_filter_counts(vault, tz);
+    let contacts = vault.list_contacts("", false).unwrap_or_default();
+    let known_contact_emails = vault.list_contact_emails().unwrap_or_default();
+    PimHydrationSnapshot {
+        cal_events,
+        tasks,
+        task_filter_counts,
+        contacts,
+        known_contact_emails,
+    }
+}
+
 impl PimShellState {
-    pub fn init(vault: &LocalMailVault, window: &mut Window, cx: &mut Context<TmailShell>) -> Self {
+    /// Initializes PIM GPUI state with zero SQL queries for instant window open.
+    /// Background startup hydration calls `hydrate_pim_snapshot` shortly after first paint.
+    pub fn init_fast(window: &mut Window, cx: &mut Context<TmailShell>) -> Self {
         let tz = mail_platform::local_utc_offset_secs();
         let now_ms = now_epoch_ms();
         let (ty, tm, td, _, _, _) = epoch_ms_to_ymd_hms_offset(now_ms, tz);
         let today_str = format!("{ty:04}-{tm:02}-{td:02}");
 
-        let cal_events = vault
-            .list_calendar_events_for_month(ty, tm, tz)
-            .unwrap_or_default();
-        let tasks = vault.list_tasks(TaskFilter::AllOpen, tz).unwrap_or_default();
-        let task_filter_counts = compute_task_filter_counts(vault, tz);
-        let contacts = vault.list_contacts("", false).unwrap_or_default();
-        let known_contact_emails = vault.list_contact_emails().unwrap_or_default();
+        let cal_events = Vec::new();
+        let tasks = Vec::new();
+        let task_filter_counts = [0usize; 6];
+        let contacts = Vec::new();
+        let known_contact_emails = HashSet::new();
 
         let cal_title_input = cx.new(|cx| InputState::new(window, cx));
         let cal_date_init = today_str.clone();
@@ -463,15 +494,13 @@ impl TmailShell {
             self.select_message_by_id(message_id, cx);
             return;
         }
-        if let Ok(all) = self.vault.search_messages(None, None, "", 400) {
-            if let Some(found) = all.into_iter().find(|m| m.id == message_id) {
-                self.active_account_id = Some(found.account_id);
-                self.active_folder_id = found.folder_id;
-                self.server_matched_uids = None;
-                self.reload_messages_from_vault(cx);
-                self.select_message_by_id(message_id, cx);
-                return;
-            }
+        if let Ok(Some(found)) = self.vault.get_message_by_id(message_id) {
+            self.active_account_id = Some(found.account_id);
+            self.active_folder_id = found.folder_id;
+            self.server_matched_uids = None;
+            self.reload_messages_from_vault(cx);
+            self.select_message_by_id(message_id, cx);
+            return;
         }
         self.status_note = tr(
             self.settings.language,

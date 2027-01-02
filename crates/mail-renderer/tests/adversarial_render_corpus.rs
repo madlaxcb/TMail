@@ -197,3 +197,115 @@ fn stage2_renders_authorized_remote_img_and_css_background_pixels() {
         out.result.document_height_px
     );
 }
+
+#[test]
+fn stage2_renders_leemunroe_responsive_table_with_block_td_and_remote_images() {
+    use mail_core::ipc::TileMeta;
+    // 1x1 opaque solid red PNG (RGBA 255, 0, 0, 255) encoded as base64 data URI.
+    const RED_PNG_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let logo_url = "https://s.example.invalid/special/fanbox/logo/bpsX52lP.png";
+    let cover_url = "https://pixiv.example.invalid/cover/post1.png";
+    let icon_url = "https://s.example.invalid/special/fanbox/icon/zYCFSbex.png";
+    let html = format!(
+        r#"<!doctype html>
+<html>
+<head>
+<style>
+  @media only screen and (max-width: 620px) {{
+    table[class="body"] .container {{ width: 100% !important; }}
+  }}
+  .hidden-preheader {{ display: none; }}
+</style>
+</head>
+<body>
+  <div class="hidden-preheader">HIDDEN_PREHEADER_TOKEN</div>
+  <table role="presentation" style="background-color: rgb(246, 246, 246); width: 100%;" width="100%">
+    <tbody>
+      <tr>
+        <td>&nbsp;</td>
+        <td style="display: block !important; margin: 0 auto !important; max-width: 580px; padding: 10px; width: 580px;">
+          <div style="box-sizing: border-box; display: block; margin: 0 auto; max-width: 580px; padding: 10px;">
+            <table role="presentation" width="100%" style="width: 100%;">
+              <tbody><tr><td>
+                <a href="https://link.example.invalid/logo"><img alt="Logo" src="{logo_url}" width="160" height="22" style="width: 160px; height: 22px;" /></a>
+              </td></tr></tbody>
+            </table>
+          </div>
+          <div style="box-sizing: border-box; display: block; margin: 0 auto; max-width: 580px; padding: 10px;">
+            <table role="presentation" style="background: #fff; border-radius: 4px; width: 100%;" width="100%">
+              <tbody>
+                <tr>
+                  <td style="font-size: 16px; padding: 24px;">
+                    <a href="https://link.example.invalid/post">
+                      <img alt="Cover" src="{cover_url}" width="480" height="180" style="width: 480px; height: 180px;" />
+                    </a>
+                    <p>WIP 2026-12-31</p>
+                    <a href="https://link.example.invalid/cta">View Post</a>
+                    <img alt="Icon" src="{icon_url}" width="24" height="24" style="width: 24px; height: 24px;" />
+                    <a href="https://link.example.invalid/faq">FAQ</a>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </td>
+        <td>&nbsp;</td>
+      </tr>
+    </tbody>
+  </table>
+</body>
+</html>"#
+    );
+
+    let mut resolved = HashMap::new();
+    resolved.insert(logo_url.to_owned(), RED_PNG_URI.to_owned());
+    resolved.insert(cover_url.to_owned(), RED_PNG_URI.to_owned());
+    resolved.insert(icon_url.to_owned(), RED_PNG_URI.to_owned());
+
+    let out = render_stage2_tiles_with_images(
+        10,
+        SandboxStatus::Enforced,
+        &html,
+        720,
+        1000,
+        PixelFormat::Rgba8,
+        false,
+        &resolved,
+    );
+    assert_eq!(out.result.stage, RenderStage::SanitizedHtmlTiles);
+    assert!(
+        out.result.document_height_px >= 280,
+        "leemunroe block-td table must not collapse; got doc_h={}",
+        out.result.document_height_px
+    );
+    assert_eq!(out.result.links.len(), 4, "all 4 links should have geometry");
+    for link in &out.result.links {
+        assert!(
+            link.bounds.width > 0.0 && link.bounds.height > 0.0,
+            "link {} collapsed to 0x0: {:?}",
+            link.href,
+            link.bounds
+        );
+    }
+    assert!(
+        !out.result
+            .text_boxes
+            .iter()
+            .any(|tb| tb.text.contains("HIDDEN_PREHEADER_TOKEN")),
+        "display: none preheader must remain hidden"
+    );
+    let mut red_px = 0usize;
+    for tile in &out.result.tiles {
+        let t: &TileMeta = tile;
+        let slice = &out.pixel_buffer[t.byte_offset..t.byte_offset + t.byte_len];
+        for px in slice.chunks_exact(4) {
+            if px[0] > 200 && px[1] < 50 && px[2] < 50 && px[3] > 200 {
+                red_px += 1;
+            }
+        }
+    }
+    assert!(
+        red_px >= 10_000,
+        "expected remote images inside block-td responsive table to paint red pixels, got {red_px}"
+    );
+}

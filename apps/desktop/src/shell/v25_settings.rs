@@ -124,7 +124,7 @@ impl TmailShell {
                         shell.status_note = msg;
                     }
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(40).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -207,7 +207,7 @@ impl TmailShell {
                         shell.status_note = msg;
                     }
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(40).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -231,9 +231,32 @@ impl TmailShell {
         cx.notify();
     }
 
+    /// Asynchronously computes both blob storage stats and full data directory overview
+    /// with a single 256-bucket traversal (single-flight, never blocks UI thread).
+    pub(crate) fn refresh_settings_storage_async(&mut self, cx: &mut Context<Self>) {
+        if self.settings_storage_loading {
+            return;
+        }
+        self.settings_storage_loading = true;
+        let vault = self.vault.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { vault.blob_and_data_dir_overview() });
+        cx.spawn(async move |this, cx| {
+            let (st, overview) = task.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.storage_stats = st;
+                shell.v29.data_overview = overview;
+                shell.settings_storage_loaded = true;
+                shell.settings_storage_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn refresh_blob_storage_stats(&mut self, cx: &mut Context<Self>) {
-        self.storage_stats = self.vault.blob_storage_stats();
-        cx.notify();
+        self.refresh_settings_storage_async(cx);
     }
 
     pub(crate) fn toggle_legacy_blob_migration(&mut self, cx: &mut Context<Self>) {
@@ -477,7 +500,7 @@ impl TmailShell {
                         };
                         shell.clamav_note = Some((BadgeTone::Info, msg.clone()));
                         shell.status_note = msg;
-                        shell.ledger_entries = shell.vault.recent_ledger_entries(40).unwrap_or_default();
+                        shell.refresh_outbound_ledger();
                     }
                     Err(err) if err.starts_with("LINUX_SYSTEM_CLAMAV:") => {
                         let sys_bin = err.trim_start_matches("LINUX_SYSTEM_CLAMAV:").to_owned();
@@ -564,7 +587,7 @@ impl TmailShell {
                         shell.status_note = msg;
                     }
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(40).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -622,7 +645,7 @@ impl TmailShell {
                         shell.status_note = note;
                     }
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(40).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })

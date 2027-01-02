@@ -26,6 +26,8 @@ pub enum EgressCategory {
     ManualUpdateCheck,
     /// User-configured or scheduled encrypted backup to S3/WebDAV.
     CloudBackup,
+    /// Custom/encrypted DNS (`PlainUdp`/`DoT`/`DoH`) queries and proxy tunnel checks/errors.
+    DnsAndProxy,
 }
 
 /// Outcome of malware scanning for an attachment.
@@ -150,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn egress_category_has_six_whitelist_items() {
+    fn egress_category_has_seven_whitelist_items() {
         let all = [
             EgressCategory::MailTransport,
             EgressCategory::OAuth2,
@@ -158,7 +160,8 @@ mod tests {
             EgressCategory::ManualDkimDns,
             EgressCategory::ManualUpdateCheck,
             EgressCategory::CloudBackup,
+            EgressCategory::DnsAndProxy,
         ];
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 7);
     }
 }

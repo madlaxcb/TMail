@@ -8,6 +8,7 @@ pub mod blob_store;
 pub mod credentials;
 pub mod crypto;
 pub mod db;
+pub mod remote_image_cache;
 
 /// Secret-protection backend for stored credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

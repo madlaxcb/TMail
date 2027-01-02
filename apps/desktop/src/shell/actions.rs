@@ -1,19 +1,21 @@
 use super::{
     ActiveTab, DraggedMessages, FocusRegion, MAX_LOCAL_ATTACHMENT_BYTES,
     AttachmentOpenCheckModalState, MAX_RAW_EML_PREVIEW_BYTES, PendingAttachmentActionKind,
-    PendingSaveConfirmation, SmallViewportMode, TmailShell,
-    can_drop_messages_to_folder, collect_known_contact_domains_for,
+    PendingSaveConfirmation, QuickFilter, SmallViewportMode, TmailShell,
+    can_drop_messages_to_folder, collect_known_contact_domains_fast_for,
+    collect_known_contact_domains_for,
     compute_shift_selection_range, extract_selected_text_boxes_text, format_raw_eml_preview,
     infer_local_attachment_mime, load_attachment_metas, push_capped_message_tab,
     sanitize_suggested_filename, sender_matches_known_domains,
 };
 use crate::command_palette::{PaletteCommandKind, build_filtered_palette_items};
 use crate::composer::ComposerState;
-use crate::theme::apply_theme_config_scaled;
+use crate::theme::{TmailPalette, apply_theme_config_scaled};
 use crate::worker_client::{RenderJobInput, WorkerSupervisor};
 use gpui::{
-    ClipboardItem, Context, Focusable as _, KeyDownEvent, PathPromptOptions, Pixels, Window,
-    WindowBounds,
+    AnyElement, ClipboardItem, Context, Focusable as _, InteractiveElement, IntoElement as _,
+    KeyDownEvent, ParentElement, PathPromptOptions, Pixels, StatefulInteractiveElement, Styled,
+    Window, WindowBounds, div,
 };
 use gpui_component::WindowExt as _;
 use mail_app_host::storage_bridge::{ComposeAttachmentInput, LocalMailVault};
@@ -24,7 +26,7 @@ use mail_core::domain::{
     step_ui_zoom_percent,
 };
 use mail_core::presentation::{
-    ActionId, BadgeTone, ResponsiveBreakpoint, resolve_shortcut_action,
+    ActionId, BadgeTone, ResponsiveBreakpoint, resolve_shortcut_action, tr,
 };
 use mail_platform::{SandboxCapabilities, reclaim_idle_heap};
 use mail_protocol::AnonymousOutboundPolicy;
@@ -76,13 +78,271 @@ impl TmailShell {
         cx.notify();
     }
 
+    /// Opens Settings immediately and lazily computes storage/blob disk stats in the background.
+    pub(crate) fn open_settings_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = ActiveTab::Settings;
+        self.schedule_idle_reclaim(cx);
+        if !self.settings_storage_loaded && !self.settings_storage_loading {
+            self.refresh_settings_storage_async(cx);
+        }
+        cx.notify();
+    }
+
+    /// P1 startup task: loads the initial virtual-list page, total count, top 200 records,
+    /// and first message attachment metadata asynchronously on a WAL read-only connection.
+    pub(crate) fn start_initial_mailbox_load(&mut self, cx: &mut Context<Self>) {
+        let spec = self.build_message_list_query_spec();
+        let _ = self.vlist.set_query(spec.clone());
+        self.vlist.total_refresh_in_flight = true;
+        let gen = self.vlist.query_generation;
+        let vault = self.vault.clone();
+        let page_size = super::virtual_mailbox::VIRTUAL_PAGE_SIZE;
+        let list_limit = self.message_list_limit;
+        let folder_id = self.active_folder_id.clone();
+
+        let task = cx.background_executor().spawn(async move {
+            let total = vault.count_messages_filtered(&spec).unwrap_or(0);
+            let page0 = if total > 0 {
+                vault
+                    .fetch_message_page(&spec, 0, page_size)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let messages = vault
+                .search_messages(None, Some(&folder_id), "", list_limit)
+                .unwrap_or_default();
+            let first_attachments = messages
+                .first()
+                .map(|m| load_attachment_metas(&vault, &m.id))
+                .unwrap_or_default();
+            (total, page0, messages, first_attachments)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (total, page0, messages, first_attachments) = task.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.vlist.query_generation != gen {
+                    return;
+                }
+                shell.vlist.total_refresh_in_flight = false;
+                shell.vlist.total_rows = total;
+                if total > 0 {
+                    shell.vlist.insert_page(gen, 0, page0);
+                } else {
+                    shell.vlist.pages_lru.clear();
+                }
+                if shell.messages.is_empty() && !messages.is_empty() {
+                    shell.messages = messages;
+                }
+                if shell.selected_msg_id.is_empty() {
+                    if let Some(first_id) = shell.messages.first().map(|m| m.id.clone()) {
+                        shell.selected_msg_id = first_id;
+                        shell.active_attachments = first_attachments;
+                        shell.dispatch_selected_render(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// P2 single sequential background hydration task: loads secondary SQL metadata,
+    /// performs one-time `account_sender_domains` backfill, and runs AV/sandbox/Thunderbird probes
+    /// without saturating CPU cores or competing for the SQLite write lock.
+    pub(crate) fn start_deferred_startup_hydration(&mut self, cx: &mut Context<Self>) {
+        let vault = self.vault.clone();
+        let accounts = self.accounts.clone();
+        let pim_tz = self.pim.tz_offset_secs;
+        let pim_year = self.pim.cal_year;
+        let pim_month = self.pim.cal_month;
+
+        let task = cx.background_executor().spawn(async move {
+            let saved_drafts = vault.list_drafts(None).unwrap_or_default();
+            let ledger_entries = vault.recent_ledger_entries(100).unwrap_or_default();
+            let ledger_total_count = vault
+                .count_ledger_entries()
+                .unwrap_or(ledger_entries.len() as u64);
+            let whitelist_rules = vault.list_remote_whitelist().unwrap_or_default();
+            let quarantine_entries = vault.list_quarantined_attachments().unwrap_or_default();
+            let pgp_keys = vault.list_pgp_keys().unwrap_or_default();
+            let smime_certs = vault.list_smime_certs().unwrap_or_default();
+            let spam_stats = vault.load_spam_model_stats().unwrap_or_default();
+            let spam_rules = vault.list_spam_rules().unwrap_or_default();
+            let sync_cursors = vault.list_sync_cursors().unwrap_or_default();
+            let sync_failures = vault.list_sync_failures(None, 50).unwrap_or_default();
+            let account_identities: HashMap<String, mail_core::domain::AccountIdentityRecord> =
+                vault
+                    .list_account_identities()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| (r.account_id.clone(), r))
+                    .collect();
+            let mail_filter_rules = vault.list_mail_filter_rules().unwrap_or_default();
+            let pim_snap =
+                super::pim_actions::hydrate_pim_snapshot(&vault, pim_tz, pim_year, pim_month);
+
+            let _ = vault.ensure_sender_domains_backfilled();
+            let known_domains = collect_known_contact_domains_fast_for(&vault, &accounts, None);
+
+            let engine_status = vault.probe_security_engine_status();
+            let sandbox_audit = vault.probe_sandbox_audit();
+            let tb_profiles = vault.discover_thunderbird_profiles();
+
+            (
+                saved_drafts,
+                ledger_entries,
+                ledger_total_count,
+                whitelist_rules,
+                quarantine_entries,
+                pgp_keys,
+                smime_certs,
+                spam_stats,
+                spam_rules,
+                sync_cursors,
+                sync_failures,
+                account_identities,
+                mail_filter_rules,
+                pim_snap,
+                known_domains,
+                engine_status,
+                sandbox_audit,
+                tb_profiles,
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (
+                saved_drafts,
+                ledger_entries,
+                ledger_total_count,
+                whitelist_rules,
+                quarantine_entries,
+                pgp_keys,
+                smime_certs,
+                spam_stats,
+                spam_rules,
+                sync_cursors,
+                sync_failures,
+                account_identities,
+                mail_filter_rules,
+                pim_snap,
+                known_domains,
+                engine_status,
+                sandbox_audit,
+                tb_profiles,
+            ) = task.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.saved_drafts.is_empty() {
+                    shell.saved_drafts = saved_drafts;
+                }
+                if shell.ledger_entries.is_empty() {
+                    shell.ledger_entries = ledger_entries;
+                    shell.ledger_total_count = ledger_total_count;
+                }
+                if shell.whitelist_rules.is_empty() {
+                    shell.whitelist_rules = whitelist_rules;
+                }
+                if shell.quarantine_entries.is_empty() {
+                    shell.quarantine_entries = quarantine_entries;
+                }
+                if shell.pgp_keys.is_empty() {
+                    shell.pgp_keys = pgp_keys;
+                }
+                if shell.smime_certs.is_empty() {
+                    shell.smime_certs = smime_certs;
+                }
+                if shell.spam_stats.total_ham_docs == 0 && shell.spam_stats.total_spam_docs == 0 {
+                    shell.spam_stats = spam_stats;
+                }
+                if shell.spam_rules.is_empty() {
+                    shell.spam_rules = spam_rules;
+                }
+                if shell.sync_cursors.is_empty() {
+                    shell.sync_cursors = sync_cursors;
+                }
+                if shell.sync_failures.is_empty() {
+                    shell.sync_failures = sync_failures;
+                }
+                if shell.account_identities.is_empty() {
+                    shell.account_identities = account_identities;
+                }
+                if shell.mail_filter_rules.is_empty() {
+                    shell.mail_filter_rules = mail_filter_rules;
+                }
+                if shell.pim.cal_events.is_empty()
+                    && shell.pim.cal_year == pim_year
+                    && shell.pim.cal_month == pim_month
+                {
+                    shell.pim.cal_events = pim_snap.cal_events;
+                }
+                if shell.pim.tasks.is_empty() && shell.pim.task_filter_counts == [0; 6] {
+                    shell.pim.tasks = pim_snap.tasks;
+                    shell.pim.task_filter_counts = pim_snap.task_filter_counts;
+                }
+                if shell.pim.contacts.is_empty() {
+                    shell.pim.contacts = pim_snap.contacts;
+                }
+                if shell.pim.known_contact_emails.is_empty() {
+                    shell.pim.known_contact_emails = pim_snap.known_contact_emails;
+                }
+                shell.known_contact_domains.extend(known_domains);
+                if shell.filter == QuickFilter::Contacts {
+                    shell.refresh_vlist_query(cx);
+                }
+                if shell.security_center.probe_pending {
+                    shell.security_center.probe_pending = false;
+                    shell.security_center.engine_status = engine_status;
+                    shell.security_center.sandbox_audit = sandbox_audit;
+                    shell.sandbox_caps.status = shell.security_center.sandbox_audit.overall_status;
+                    if let Some(first) = shell.security_center.sandbox_audit.checks.first() {
+                        shell.sandbox_caps.detail = first.detail.clone();
+                    }
+                }
+                if shell.tb_detected_profiles.is_empty() {
+                    shell.tb_detected_profiles = tb_profiles;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Delays background IDLE, bulk sync, and update checks by 500ms so first-frame paint
+    /// and the initial mailbox read complete with zero disk/CPU contention.
+    pub(crate) fn schedule_startup_background_sync(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.settings.auto_sync_idle {
+                    shell.restart_idle_watcher(cx);
+                }
+                if shell.settings.full_background_sync
+                    && !shell.configured_endpoint_accounts.is_empty()
+                {
+                    shell.start_or_resume_bulk_sync_for_active(false, cx);
+                }
+                if shell.settings.auto_check_updates
+                    && !shell.settings.update_manifest_url.trim().is_empty()
+                {
+                    shell.trigger_update_check(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn reload_messages_from_vault(&mut self, cx: &mut Context<Self>) {
         let folder_filter = if self.search_query.trim().is_empty() {
             Some(self.active_folder_id.as_str())
         } else {
             None
         };
-        self.known_contact_domains = collect_known_contact_domains_for(
+        let same_view_query = self.vlist.query_spec == self.build_message_list_query_spec();
+        self.known_contact_domains = collect_known_contact_domains_fast_for(
             &self.vault,
             &self.accounts,
             self.active_account_id.as_deref(),
@@ -98,22 +358,591 @@ impl TmailShell {
             .unwrap_or_default();
 
         if !self.messages.iter().any(|m| m.id == self.selected_msg_id) {
-            self.selected_msg_id = self
-                .messages
-                .first()
-                .map(|m| m.id.clone())
-                .unwrap_or_default();
-            self.active_attachments = if self.selected_msg_id.is_empty() {
-                Vec::new()
+            // Preserve the user's currently open older message (beyond the top-200 window)
+            // when a background sync/IDLE refresh fires and the message still belongs to the
+            // active view, instead of yanking the reader back to the newest top message.
+            let preserved = if !self.selected_msg_id.is_empty()
+                && (same_view_query || self.search_query.trim().is_empty())
+            {
+                self.vault
+                    .get_message_by_id(&self.selected_msg_id)
+                    .ok()
+                    .flatten()
+                    .filter(|m| {
+                        super::message_belongs_to_active_view(
+                            m,
+                            self.active_account_id.as_deref(),
+                            folder_filter,
+                            &self.folders,
+                        )
+                    })
             } else {
-                load_attachment_metas(&self.vault, &self.selected_msg_id)
+                None
             };
-            self.latest_render = None;
-            self.hovered_link = None;
-            self.show_full_headers = false;
-            self.raw_source_modal = None;
-            self.dispatch_selected_render(cx);
+
+            if let Some(msg) = preserved {
+                self.messages.push(msg);
+            } else {
+                self.selected_msg_id = self
+                    .messages
+                    .first()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_default();
+                self.active_attachments = if self.selected_msg_id.is_empty() {
+                    Vec::new()
+                } else {
+                    load_attachment_metas(&self.vault, &self.selected_msg_id)
+                };
+                self.latest_render = None;
+                self.hovered_link = None;
+                self.show_full_headers = false;
+                self.raw_source_modal = None;
+                self.dispatch_selected_render(cx);
+            }
         }
+        if same_view_query {
+            self.refresh_vlist_preserve_total(cx);
+        } else {
+            self.refresh_vlist_query(cx);
+        }
+    }
+
+    pub(crate) fn build_message_list_query_spec(&self) -> mail_core::domain::MessageListQuerySpec {
+        let folder_id = if self.search_query.trim().is_empty() {
+            Some(self.active_folder_id.clone())
+        } else {
+            None
+        };
+        let sender_domains = if self.filter == QuickFilter::Contacts {
+            let mut doms: Vec<String> = self.known_contact_domains.iter().cloned().collect();
+            doms.sort();
+            doms
+        } else {
+            Vec::new()
+        };
+        mail_core::domain::MessageListQuerySpec {
+            account_id: self.active_account_id.clone(),
+            folder_id,
+            search_query: self.search_query.clone(),
+            filter_unread: self.filter == QuickFilter::Unread,
+            filter_starred: self.filter == QuickFilter::Starred,
+            filter_attachments: self.filter == QuickFilter::Attachments,
+            filter_security: self.filter == QuickFilter::Security,
+            active_tag: self.active_tag_filter.clone(),
+            sender_domains,
+            server_uid_filter: self
+                .server_matched_uids
+                .as_ref()
+                .map(|s| {
+                    let mut v: Vec<u32> = s.iter().copied().collect();
+                    v.sort_unstable();
+                    v
+                }),
+            group_by_thread: self.settings.threaded_view,
+        }
+    }
+
+    pub(crate) fn refresh_vlist_query(&mut self, cx: &mut Context<Self>) {
+        let spec = self.build_message_list_query_spec();
+        let changed = self.vlist.set_query(spec.clone());
+        if !changed && self.vlist.total_refresh_in_flight {
+            return;
+        }
+        self.vlist.total_refresh_in_flight = true;
+        let gen = self.vlist.query_generation;
+        let vault = self.vault.clone();
+        let page_size = super::virtual_mailbox::VIRTUAL_PAGE_SIZE;
+        let task = cx.background_executor().spawn(async move {
+            let total = vault.count_messages_filtered(&spec).unwrap_or(0);
+            let page0 = if total > 0 {
+                vault
+                    .fetch_message_page(&spec, 0, page_size)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (total, page0)
+        });
+        cx.spawn(async move |this, cx| {
+            let (total, page0) = task.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.vlist.query_generation != gen {
+                    return;
+                }
+                shell.vlist.total_refresh_in_flight = false;
+                shell.vlist.total_rows = total;
+                if total > 0 {
+                    shell.vlist.insert_page(gen, 0, page0);
+                } else {
+                    shell.vlist.pages_lru.clear();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_vlist_preserve_total(&mut self, cx: &mut Context<Self>) {
+        let spec = self.build_message_list_query_spec();
+        let changed_spec = self.vlist.set_query(spec.clone());
+        if !changed_spec && self.vlist.total_refresh_in_flight {
+            return;
+        }
+        self.vlist.total_refresh_in_flight = true;
+        let gen = self.vlist.query_generation;
+        let visible_pages = self.vlist.visible_page_indices();
+        let vault = self.vault.clone();
+        let page_size = super::virtual_mailbox::VIRTUAL_PAGE_SIZE;
+        let task = cx.background_executor().spawn(async move {
+            let total = vault.count_messages_filtered(&spec).unwrap_or(0);
+            let mut fetched = Vec::with_capacity(visible_pages.len());
+            if total > 0 {
+                let max_page = total.saturating_sub(1) / page_size;
+                for p in visible_pages {
+                    if p <= max_page {
+                        let rows = vault
+                            .fetch_message_page(&spec, p * page_size, page_size)
+                            .unwrap_or_default();
+                        fetched.push((p, rows));
+                    }
+                }
+                if fetched.is_empty() {
+                    let rows = vault
+                        .fetch_message_page(&spec, 0, page_size)
+                        .unwrap_or_default();
+                    fetched.push((0, rows));
+                }
+            }
+            (total, fetched)
+        });
+        cx.spawn(async move |this, cx| {
+            let (total, fetched) = task.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.vlist.apply_background_refresh(gen, total, fetched) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Requests uncached virtual-list pages covering `visible_range` (±1 neighbor page).
+    /// Safe to invoke during `uniform_list` layout/render: never calls `cx.notify()` synchronously.
+    pub(crate) fn request_vlist_pages(
+        &mut self,
+        visible_range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let need = self.vlist.claim_pages_for_range(visible_range);
+        if need.is_empty() {
+            return;
+        }
+        let gen = self.vlist.query_generation;
+        let spec = self.vlist.query_spec.clone();
+        let vault = self.vault.clone();
+        let page_size = super::virtual_mailbox::VIRTUAL_PAGE_SIZE;
+        for page_idx in need {
+            let spec_p = spec.clone();
+            let vault_p = vault.clone();
+            let task = cx.background_executor().spawn(async move {
+                vault_p.fetch_message_page(&spec_p, page_idx * page_size, page_size)
+            });
+            cx.spawn(async move |this, cx| {
+                let res = task.await;
+                let _ = this.update(cx, |shell, cx| {
+                    match res {
+                        Ok(rows) => {
+                            if shell.vlist.insert_page(gen, page_idx, rows) {
+                                cx.notify();
+                            }
+                        }
+                        Err(_) => {
+                            shell.vlist.release_in_flight(gen, page_idx);
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn select_virtual_message_with_modifiers(
+        &mut self,
+        row_idx: usize,
+        message_id: String,
+        account_id: String,
+        unread: bool,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if shift {
+            let anchor_id = self
+                .selection_anchor_id
+                .clone()
+                .or_else(|| (!self.selected_msg_id.is_empty()).then(|| self.selected_msg_id.clone()));
+            let anchor_pos = anchor_id.as_deref().and_then(|aid| {
+                self.vlist.pages_lru.iter().find_map(|(p, rows)| {
+                    rows.iter()
+                        .position(|m| m.id == aid)
+                        .map(|off| p * super::virtual_mailbox::VIRTUAL_PAGE_SIZE + off)
+                })
+            });
+            if let Some(a_idx) = anchor_pos {
+                let lo = a_idx.min(row_idx);
+                let hi = a_idx.max(row_idx);
+                if hi.saturating_sub(lo) <= 5_000 {
+                    if let Ok(ids) = self
+                        .vault
+                        .list_message_ids_in_range(&self.vlist.query_spec, lo, hi)
+                    {
+                        self.selected_msg_ids = ids.into_iter().collect();
+                    }
+                } else {
+                    self.selected_msg_ids.insert(message_id.clone());
+                }
+            } else {
+                self.selected_msg_ids.insert(message_id.clone());
+            }
+            if self.selection_anchor_id.is_none() {
+                self.selection_anchor_id = Some(message_id.clone());
+            }
+            self.select_virtual_message_by_id(&message_id, &account_id, false, false, cx);
+            return;
+        }
+        if ctrl {
+            if self.selected_msg_ids.is_empty() && !self.selected_msg_id.is_empty() {
+                self.selected_msg_ids.insert(self.selected_msg_id.clone());
+            }
+            if !self.selected_msg_ids.remove(&message_id) {
+                self.selected_msg_ids.insert(message_id.clone());
+            }
+            self.selection_anchor_id = Some(message_id.clone());
+            self.select_virtual_message_by_id(&message_id, &account_id, false, false, cx);
+            return;
+        }
+        self.select_virtual_message_by_id(&message_id, &account_id, unread, true, cx);
+    }
+
+    pub(crate) fn select_virtual_message_by_id(
+        &mut self,
+        message_id: &str,
+        account_id: &str,
+        mark_read: bool,
+        clear_multi: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(Some(mut msg)) = self.vault.get_message_by_id(message_id) else {
+            return;
+        };
+        if mark_read && msg.unread {
+            let _ = self.vault.set_message_read_state(account_id, message_id, false);
+            msg.unread = false;
+            self.vlist.patch_row_flags(message_id, Some(false), None);
+        }
+        if let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg.id) {
+            *existing = msg.clone();
+        } else {
+            // Keep `self.messages` bounded while ensuring `current_message()` resolves instantly.
+            if self.messages.len() > 2_000 {
+                self.messages.pop();
+            }
+            self.messages.push(msg.clone());
+        }
+        self.selected_msg_id = msg.id.clone();
+        if clear_multi {
+            self.selected_msg_ids.clear();
+            self.selection_anchor_id = Some(msg.id.clone());
+        }
+        self.focus_region = FocusRegion::MessageList;
+        self.keyboard_focus_visible = false;
+        self.small_pane_mode = SmallViewportMode::Reader;
+        self.active_tab = ActiveTab::Inbox;
+        self.reset_reader_interaction_state(msg.id.clone(), &msg, cx);
+    }
+
+    pub(crate) fn start_or_resume_bulk_sync_for_active(
+        &mut self,
+        active_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target_acct = if active_only {
+            self.active_account_id.as_deref().or_else(|| {
+                self.folders
+                    .iter()
+                    .find(|f| f.id == self.active_folder_id)
+                    .map(|f| f.account_id.as_str())
+            })
+        } else {
+            None
+        };
+        let lang = self.settings.language;
+        match self.vault.start_or_resume_bulk_sync(
+            target_acct,
+            None,
+            self.settings.full_sync_body_policy,
+            self.settings.full_sync_include_spam_trash,
+            self.settings.full_sync_throttle_ms,
+        ) {
+            Ok(0) => {
+                self.bulk_sync_snap = self.vault.bulk_sync_live_snapshot();
+            }
+            Ok(n) => {
+                self.bulk_sync_snap = self.vault.bulk_sync_live_snapshot();
+                self.status_note = if lang.is_zh() {
+                    format!("已启动 {n} 个账户的全量后台同步（低优先级、可随时暂停）")
+                } else {
+                    format!("Started full background sync for {n} account(s) (resumable, low-priority)")
+                };
+            }
+            Err(err) => {
+                self.status_note = err;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn pause_bulk_sync_now(&mut self, cx: &mut Context<Self>) {
+        self.vault.pause_bulk_sync();
+        self.bulk_sync_snap = self.vault.bulk_sync_live_snapshot();
+        cx.notify();
+    }
+
+    pub(crate) fn start_bulk_sync_progress_watcher(&mut self, cx: &mut Context<Self>) {
+        if self.bulk_sync_watcher_started {
+            return;
+        }
+        self.bulk_sync_watcher_started = true;
+        let vault = self.vault.clone();
+        cx.spawn(async move |this, cx| {
+            let mut last_rev = 0u64;
+            let mut last_synced_headers = u32::MAX;
+            let mut last_folder_id = String::new();
+            let mut last_list_refresh = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(std::time::Instant::now);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let snap = vault.bulk_sync_live_snapshot();
+                if snap.progress_rev == last_rev {
+                    continue;
+                }
+                let status_changed_to_terminal = matches!(
+                    snap.status,
+                    mail_core::domain::BulkSyncRunStatus::Completed
+                        | mail_core::domain::BulkSyncRunStatus::Paused
+                        | mail_core::domain::BulkSyncRunStatus::Error
+                );
+                let headers_changed = snap.synced_headers != last_synced_headers
+                    || snap.active_folder_id != last_folder_id;
+                last_rev = snap.progress_rev;
+                let should_refresh_ledger = status_changed_to_terminal
+                    || last_list_refresh.elapsed() >= Duration::from_millis(1500);
+                let should_refresh_list =
+                    status_changed_to_terminal || (headers_changed && should_refresh_ledger);
+                if should_refresh_ledger {
+                    last_list_refresh = std::time::Instant::now();
+                }
+                if should_refresh_list {
+                    last_synced_headers = snap.synced_headers;
+                    last_folder_id = snap.active_folder_id.clone();
+                }
+                let updated = this.update(cx, |shell, cx| {
+                    shell.bulk_sync_snap = snap;
+                    if should_refresh_ledger {
+                        shell.refresh_outbound_ledger();
+                    }
+                    if should_refresh_list {
+                        if status_changed_to_terminal {
+                            shell.refresh_account_metadata();
+                            shell.reload_messages_from_vault(cx);
+                        } else {
+                            shell.refresh_vlist_preserve_total(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_bulk_sync_settings_card(
+        &self,
+        p: &TmailPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.settings.language;
+        let policy = self.settings.full_sync_body_policy;
+        let chip = |id: &'static str, label: String, active: bool| {
+            div()
+                .id(id)
+                .px(p.sp(10.0))
+                .py(p.sp(4.0))
+                .rounded(p.r_md)
+                .bg(if active { p.selected } else { p.subtle_fill })
+                .border_1()
+                .border_color(if active { p.accent } else { p.border_subtle })
+                .text_size(p.sp(11.5))
+                .text_color(if active { p.accent } else { p.text_primary })
+                .cursor_pointer()
+                .child(label)
+        };
+        let is_running = matches!(
+            self.bulk_sync_snap.status,
+            mail_core::domain::BulkSyncRunStatus::Running
+                | mail_core::domain::BulkSyncRunStatus::ThrottledBackoff
+        );
+        div()
+            .p(p.sp(14.0))
+            .rounded(p.r_lg)
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .gap(p.sp(10.0))
+            .child(
+                div()
+                    .text_size(p.sp(14.0))
+                    .text_color(p.text_primary)
+                    .child(tr(
+                        lang,
+                        "Full-Mailbox Background Sync & Virtual Scrolling (100k–500k+)",
+                        "全量后台同步与虚拟滚动（10 万–50 万封以上）",
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(p.sp(11.5))
+                    .text_color(p.text_secondary)
+                    .child(tr(
+                        lang,
+                        "Resumable low-priority OS worker threads mirror remote \\Seen/\\Flagged flags 1:1 without blocking the UI or spamming notifications.",
+                        "独立低优先级后台线程断点续传拉取，严格 1:1 同步服务端已读/星标状态，不阻塞界面、不触发新邮件弹窗轰炸。",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(p.sp(6.0))
+                    .child(
+                        chip(
+                            "set-full-bg-sync-toggle",
+                            if self.settings.full_background_sync {
+                                tr(lang, "Auto Full Sync: ON", "启动自动全量同步：开").to_owned()
+                            } else {
+                                tr(lang, "Auto Full Sync: OFF (Default)", "启动自动全量同步：关（默认）").to_owned()
+                            },
+                            self.settings.full_background_sync,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.full_background_sync = !this.settings.full_background_sync;
+                            this.persist_settings();
+                            if this.settings.full_background_sync {
+                                this.start_or_resume_bulk_sync_for_active(false, cx);
+                            } else {
+                                this.pause_bulk_sync_now(cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "set-full-sync-spam-trash",
+                            if self.settings.full_sync_include_spam_trash {
+                                tr(lang, "Include Spam & Trash: ON", "包含垃圾/废纸篓：开").to_owned()
+                            } else {
+                                tr(lang, "Include Spam & Trash: OFF", "包含垃圾/废纸篓：关").to_owned()
+                            },
+                            self.settings.full_sync_include_spam_trash,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.full_sync_include_spam_trash =
+                                !this.settings.full_sync_include_spam_trash;
+                            this.persist_settings();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "set-full-sync-action-btn",
+                            if is_running {
+                                tr(lang, "Pause Full Sync", "暂停全量同步").to_owned()
+                            } else {
+                                tr(lang, "Start / Resume All Accounts", "立即开始 / 续传全部账户").to_owned()
+                            },
+                            is_running,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_running {
+                                this.pause_bulk_sync_now(cx);
+                            } else {
+                                this.start_or_resume_bulk_sync_for_active(false, cx);
+                            }
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(p.sp(6.0))
+                    .child(
+                        div()
+                            .text_size(p.sp(11.0))
+                            .text_color(p.text_tertiary)
+                            .child(tr(lang, "Body Policy:", "正文策略：")),
+                    )
+                    .child(
+                        chip(
+                            "set-bulk-policy-headers",
+                            tr(lang, "Headers Only (Fastest)", "仅邮件头（最快，推荐）").to_owned(),
+                            matches!(policy, mail_core::domain::FullSyncBodyPolicy::HeadersOnly),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.full_sync_body_policy =
+                                mail_core::domain::FullSyncBodyPolicy::HeadersOnly;
+                            this.persist_settings();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "set-bulk-policy-90d",
+                            tr(lang, "Recent 90 Days Bodies", "最近 90 天正文").to_owned(),
+                            matches!(policy, mail_core::domain::FullSyncBodyPolicy::RecentBodiesDays(_)),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.full_sync_body_policy =
+                                mail_core::domain::FullSyncBodyPolicy::RecentBodiesDays(90);
+                            this.persist_settings();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "set-bulk-policy-all",
+                            tr(lang, "Archive All Bodies", "归档全部正文").to_owned(),
+                            matches!(policy, mail_core::domain::FullSyncBodyPolicy::AllBodies),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.full_sync_body_policy =
+                                mail_core::domain::FullSyncBodyPolicy::AllBodies;
+                            this.persist_settings();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(crate) fn visible_message_indices(&self) -> Vec<usize> {
@@ -171,6 +1000,7 @@ impl TmailShell {
                 if let Some(m) = self.messages.get_mut(index) {
                     m.unread = false;
                 }
+                self.vlist.patch_row_flags(&msg.id, Some(false), None);
             }
             self.reset_reader_interaction_state(msg.id.clone(), &msg, cx);
         }
@@ -228,15 +1058,23 @@ impl TmailShell {
     }
 
     pub(crate) fn select_message_by_id(&mut self, message_id: &str, cx: &mut Context<Self>) {
-        if let Some(idx) = self.messages.iter().position(|m| m.id == message_id) {
-            let msg = self.messages[idx].clone();
-            self.selected_msg_id = msg.id.clone();
-            self.selected_msg_ids.clear();
-            self.selection_anchor_id = Some(msg.id.clone());
-            self.small_pane_mode = SmallViewportMode::Reader;
-            self.active_tab = ActiveTab::Inbox;
-            self.reset_reader_interaction_state(msg.id.clone(), &msg, cx);
-        }
+        let msg = if let Some(idx) = self.messages.iter().position(|m| m.id == message_id) {
+            self.messages[idx].clone()
+        } else if let Ok(Some(fetched)) = self.vault.get_message_by_id(message_id) {
+            if self.messages.len() > 2_000 {
+                self.messages.pop();
+            }
+            self.messages.push(fetched.clone());
+            fetched
+        } else {
+            return;
+        };
+        self.selected_msg_id = msg.id.clone();
+        self.selected_msg_ids.clear();
+        self.selection_anchor_id = Some(msg.id.clone());
+        self.small_pane_mode = SmallViewportMode::Reader;
+        self.active_tab = ActiveTab::Inbox;
+        self.reset_reader_interaction_state(msg.id.clone(), &msg, cx);
     }
 
     pub(crate) fn open_message_in_tab(
@@ -287,7 +1125,22 @@ impl TmailShell {
         self.active_attachments = load_attachment_metas(&self.vault, &msg_id);
         self.allow_remote_for_current = false;
         self.resolved_remote_images.clear();
+        self.cached_remote_image_urls.clear();
         self.remote_failed_reasons.clear();
+        if self.settings.cache_loaded_remote_images
+            && !self.vault.enterprise_policy().lock_remote_content_blocked
+        {
+            if let Ok(cached_imgs) = self
+                .vault
+                .load_cached_remote_images(&msg.account_id, &msg_id)
+            {
+                if !cached_imgs.is_empty() {
+                    self.cached_remote_image_urls = cached_imgs.keys().cloned().collect();
+                    self.resolved_remote_images = cached_imgs;
+                    self.allow_remote_for_current = true;
+                }
+            }
+        }
         self.auto_remote_attempted_msg_id = None;
         self.show_whitelist_popover = false;
         self.show_remote_urls_popover = false;
@@ -519,6 +1372,11 @@ impl TmailShell {
         cx.notify();
     }
 
+    pub(crate) fn refresh_outbound_ledger(&mut self) {
+        self.ledger_total_count = self.vault.count_ledger_entries().unwrap_or(0);
+        self.ledger_entries = self.vault.recent_ledger_entries(100).unwrap_or_default();
+    }
+
     pub(crate) fn refresh_account_metadata(&mut self) {
         self.accounts = self.vault.list_accounts().unwrap_or_default();
         self.configured_endpoint_accounts = self
@@ -529,7 +1387,7 @@ impl TmailShell {
         self.sync_cursors = self.vault.list_sync_cursors().unwrap_or_default();
         self.sync_failures = self.vault.list_sync_failures(None, 50).unwrap_or_default();
         self.folders = self.vault.list_folders(None).unwrap_or_default();
-        self.ledger_entries = self.vault.recent_ledger_entries(20).unwrap_or_default();
+        self.refresh_outbound_ledger();
     }
 
     pub(crate) fn cycle_account_color(&mut self, account_id: &str, cx: &mut Context<Self>) {
@@ -1292,7 +2150,7 @@ impl TmailShell {
                     }
                     Err(err) => shell.status_note = format!("IMAP SEARCH: {err}"),
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(20).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -1452,6 +2310,10 @@ impl TmailShell {
                             true
                         }
                         Err(_) => {
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.refresh_outbound_ledger();
+                                cx.notify();
+                            });
                             cx.background_executor()
                                 .timer(Duration::from_secs(backoff_secs))
                                 .await;
@@ -1675,7 +2537,7 @@ impl TmailShell {
                     }
                     Err(err) => shell.status_note = format!("Outbound retry error: {err}"),
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(20).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -1734,7 +2596,7 @@ impl TmailShell {
                         shell.status_note = msg;
                     }
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(20).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -1808,7 +2670,7 @@ impl TmailShell {
                         shell.status_note = msg;
                     }
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(20).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -1969,7 +2831,7 @@ impl TmailShell {
 
     pub(crate) fn request_lock_vault(&mut self, cx: &mut Context<Self>) {
         if !self.vault.posture.user_master_password {
-            self.active_tab = ActiveTab::Settings;
+            self.open_settings_tab(cx);
             self.vault_pw_editor_open = true;
             self.vault_pw_note = Some((
                 BadgeTone::Info,
@@ -3096,7 +3958,7 @@ impl TmailShell {
         self.pending_undo_outbound = Some((rec.id.clone(), subj));
         self.status_note = format!("Queued outbound {} ({undo_secs}s undo window)", rec.id);
         self.saved_drafts = self.vault.list_drafts(None).unwrap_or_default();
-        self.ledger_entries = self.vault.recent_ledger_entries(20).unwrap_or_default();
+        self.refresh_outbound_ledger();
         let vault = self.vault.clone();
         cx.spawn(async move |this, cx| {
             if undo_secs > 0 {
@@ -3141,7 +4003,7 @@ impl TmailShell {
                         shell.status_note = format!("Outbound SMTP error: {err}");
                     }
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(20).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -3576,12 +4438,12 @@ impl TmailShell {
             }
             PaletteCommandKind::ExportEml => self.export_selected_eml_via_dialog(cx),
             PaletteCommandKind::OpenSecurityCenter => {
+                self.refresh_outbound_ledger();
                 self.active_tab = ActiveTab::SecurityCenter;
                 cx.notify();
             }
             PaletteCommandKind::OpenSettings => {
-                self.active_tab = ActiveTab::Settings;
-                cx.notify();
+                self.open_settings_tab(cx);
             }
             PaletteCommandKind::SwitchCalendar => {
                 self.switch_to_pim_tab(ActiveTab::Calendar, cx);
@@ -4022,6 +4884,21 @@ impl TmailShell {
         .detach();
     }
 
+    fn compute_remote_images_fingerprint(map: &std::collections::HashMap<String, String>) -> u64 {
+        if map.is_empty() {
+            return 0;
+        }
+        use std::hash::{Hash as _, Hasher as _};
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for k in keys {
+            k.hash(&mut h);
+            map[k].len().hash(&mut h);
+        }
+        h.finish()
+    }
+
     pub(crate) fn load_remote_images_via_proxy(
         &mut self,
         urls: Vec<String>,
@@ -4038,10 +4915,32 @@ impl TmailShell {
         }
         let vault = self.vault.clone();
         let msg_id_check = self.selected_msg_id.clone();
+        let msg_id_for_cache = msg_id_check.clone();
+        let account_id_for_cache = self
+            .current_message()
+            .map(|m| m.account_id.clone())
+            .unwrap_or_default();
+        let should_cache = self.settings.cache_loaded_remote_images;
+        let max_mib = self.settings.remote_image_cache_max_mib;
         cx.spawn(async move |this, cx| {
             let fetched = cx
                 .background_executor()
-                .spawn(async move { vault.fetch_remote_images(&urls) })
+                .spawn(async move {
+                    let res = vault.fetch_remote_images(&urls);
+                    if should_cache && !account_id_for_cache.is_empty() {
+                        if let Ok(ref sum) = res {
+                            if !sum.resolved_data_uris.is_empty() {
+                                let _ = vault.save_cached_remote_images(
+                                    &account_id_for_cache,
+                                    &msg_id_for_cache,
+                                    &sum.resolved_data_uris,
+                                    max_mib,
+                                );
+                            }
+                        }
+                    }
+                    res
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if shell.selected_msg_id != msg_id_check {
@@ -4051,9 +4950,15 @@ impl TmailShell {
                     Ok(summary) => {
                         let loaded = summary.resolved_data_uris.len();
                         let failed = summary.failed_reasons.len();
-                        shell.resolved_remote_images = summary.resolved_data_uris;
+                        for (k, v) in summary.resolved_data_uris {
+                            shell.cached_remote_image_urls.remove(&k);
+                            shell.resolved_remote_images.insert(k, v);
+                        }
                         shell.remote_failed_reasons = summary.failed_reasons;
-                        shell.allow_remote_for_current = loaded > 0;
+                        shell.allow_remote_for_current = !shell.resolved_remote_images.is_empty();
+                        if should_cache && loaded > 0 {
+                            shell.v29.data_overview = shell.vault.data_dir_overview();
+                        }
                         shell.status_note = if shell.settings.language.is_zh() {
                             if failed > 0 {
                                 format!(
@@ -4074,7 +4979,7 @@ impl TmailShell {
                         shell.status_note = format!("Privacy Proxy error: {err}");
                     }
                 }
-                shell.ledger_entries = shell.vault.recent_ledger_entries(20).unwrap_or_default();
+                shell.refresh_outbound_ledger();
                 shell.dispatch_selected_render(cx);
                 cx.notify();
             });
@@ -4095,13 +5000,15 @@ impl TmailShell {
         let zoom_milli = self.zoom_milli;
         let viewport_w_px = self.last_reader_viewport_w;
         let dark_html_adapt = self.settings.dark_html_adapt;
+        let remote_images_fingerprint = Self::compute_remote_images_fingerprint(&resolved_imgs);
         let cache_key = super::RenderCacheKey {
             message_id: msg.id.clone(),
             viewport_width_px: viewport_w_px,
             scale_factor_milli: zoom_milli,
             dark_mode_adapt: dark_html_adapt,
+            remote_images_fingerprint,
         };
-        let is_cacheable_render = !allow_remote && resolved_imgs.is_empty();
+        let is_cacheable_render = !allow_remote || !resolved_imgs.is_empty();
 
         // Instant zero-IPC hit when this message was pre-rendered or recently viewed.
         if is_cacheable_render {
@@ -4129,6 +5036,9 @@ impl TmailShell {
                     status: cached.sandbox,
                     detail: cached.sandbox_detail.clone(),
                 };
+                if cached.sandbox != mail_core::SandboxStatus::Enforced {
+                    self.security_center.probe_pending = false;
+                }
                 self.hovered_link = None;
                 self.latest_render = Some(cached);
                 self.render_in_flight = false;
@@ -4195,9 +5105,8 @@ impl TmailShell {
                     if let Some(m) = shell.messages.iter_mut().find(|m| m.id == msg_id_check) {
                         m.raw_blob_uuid = Some(new_uuid.clone());
                     }
-                    shell.ledger_entries =
-                        shell.vault.recent_ledger_entries(20).unwrap_or_default();
                 }
+                shell.refresh_outbound_ledger();
                 let inserted_atts = shell
                     .vault
                     .sync_stage1_attachments_to_db(&msg_id_check, &result.stage1.attachments)
@@ -4245,6 +5154,9 @@ impl TmailShell {
                         status: result.sandbox,
                         detail: result.sandbox_detail.clone(),
                     };
+                    if result.sandbox != mail_core::SandboxStatus::Enforced {
+                        shell.security_center.probe_pending = false;
+                    }
                     shell.hovered_link = None;
                     if is_cacheable_render {
                         shell.render_cache.insert(cache_key, result.clone());
@@ -4286,6 +5198,7 @@ impl TmailShell {
                         viewport_width_px: cur_vw,
                         scale_factor_milli: cur_zoom,
                         dark_mode_adapt: cur_dark,
+                        remote_images_fingerprint: 0,
                     })
             })
             .take(super::PRERENDER_NEW_MAIL_BATCH_LIMIT)
@@ -4318,6 +5231,7 @@ impl TmailShell {
                                 viewport_width_px: shell.last_reader_viewport_w,
                                 scale_factor_milli: shell.zoom_milli,
                                 dark_mode_adapt: shell.settings.dark_html_adapt,
+                                remote_images_fingerprint: 0,
                             };
                             let already_cached = shell.render_cache.contains(&key);
                             let fg_busy = shell.render_in_flight;
@@ -4396,8 +5310,7 @@ impl TmailShell {
                         if let Some(m) = shell.messages.iter_mut().find(|m| m.id == msg_id) {
                             m.raw_blob_uuid = Some(new_uuid.clone());
                         }
-                        shell.ledger_entries =
-                            shell.vault.recent_ledger_entries(20).unwrap_or_default();
+                        shell.refresh_outbound_ledger();
                     }
                     let inserted_atts = shell
                         .vault
@@ -4417,6 +5330,7 @@ impl TmailShell {
                         viewport_width_px: vw,
                         scale_factor_milli: zoom,
                         dark_mode_adapt: dark,
+                        remote_images_fingerprint: 0,
                     };
                     shell.render_cache.insert(cache_key, result.clone());
 

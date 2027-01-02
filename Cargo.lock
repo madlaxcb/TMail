@@ -4870,6 +4870,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 name = "mail-app-host"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "mail-core",
  "mail-platform",
  "mail-protocol",
@@ -4927,6 +4928,7 @@ dependencies = [
  "mail-core",
  "mail-storage",
  "rcgen",
+ "resvg 0.46.0",
  "ring",
  "rustls",
  "rustls-pki-types",

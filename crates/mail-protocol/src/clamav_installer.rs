@@ -278,9 +278,18 @@ pub fn download_and_verify_clamav_zip(
     dest_zip: &Path,
     timeout: Duration,
 ) -> Result<(String, u64), String> {
-    download_and_verify_clamav_zip_inner(connector, raw_url, expected_sha256, dest_zip, timeout, false)
+    download_and_verify_clamav_zip_detailed(
+        connector,
+        raw_url,
+        expected_sha256,
+        dest_zip,
+        timeout,
+        false,
+    )
+    .map_err(|(_, _, e)| e)
 }
 
+#[cfg(test)]
 fn download_and_verify_clamav_zip_inner(
     connector: &StrictTlsConnector,
     raw_url: &str,
@@ -289,15 +298,40 @@ fn download_and_verify_clamav_zip_inner(
     timeout: Duration,
     allow_test_loopback: bool,
 ) -> Result<(String, u64), String> {
+    download_and_verify_clamav_zip_detailed(
+        connector,
+        raw_url,
+        expected_sha256,
+        dest_zip,
+        timeout,
+        allow_test_loopback,
+    )
+    .map_err(|(_, _, e)| e)
+}
+
+fn download_and_verify_clamav_zip_detailed(
+    connector: &StrictTlsConnector,
+    raw_url: &str,
+    expected_sha256: &str,
+    dest_zip: &Path,
+    timeout: Duration,
+    allow_test_loopback: bool,
+) -> Result<(String, u64), (String, u64, String)> {
     let started = Instant::now();
     let mut current_url = raw_url.to_owned();
     let mut total_sent = 0u64;
+    let mut last_host = Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "clamav-download".to_owned());
 
     for _hop in 0..=MAX_REDIRECTS {
         let remaining = timeout
             .checked_sub(started.elapsed())
-            .ok_or_else(|| "ClamAV download exceeded total timeout".to_owned())?;
-        let (url, host, port) = validate_download_url(&current_url, allow_test_loopback)?;
+            .ok_or_else(|| (last_host.clone(), total_sent, "ClamAV download exceeded total timeout".to_owned()))?;
+        let (url, host, port) = validate_download_url(&current_url, allow_test_loopback)
+            .map_err(|e| (last_host.clone(), total_sent, e))?;
+        last_host = host.clone();
         let mut path = if url.path().is_empty() {
             "/".to_owned()
         } else {
@@ -316,7 +350,8 @@ fn download_and_verify_clamav_zip_inner(
             allow_test_loopback,
             conn_timeout,
             &transport,
-        )?;
+        )
+        .map_err(|e| (host.clone(), total_sent, e))?;
         let mut tls_opt = None;
         let mut last_err = String::from("no validated address attempted");
         if transport.should_use_proxy_for(&host) {
@@ -348,7 +383,7 @@ fn download_and_verify_clamav_zip_inner(
                 }
             }
         }
-        let mut tls = tls_opt.ok_or(last_err)?;
+        let mut tls = tls_opt.ok_or_else(|| (host.clone(), total_sent, last_err))?;
         let host_hdr = if port == 443 {
             host.clone()
         } else {
@@ -359,7 +394,7 @@ fn download_and_verify_clamav_zip_inner(
         );
         tls.write_all(req.as_bytes())
             .and_then(|_| tls.flush())
-            .map_err(|e| format!("write ClamAV download request failed: {e}"))?;
+            .map_err(|e| (host.clone(), total_sent, format!("write ClamAV download request failed: {e}")))?;
         total_sent = total_sent.saturating_add(req.len() as u64);
 
         let limits = HttpReadLimits::new(MAX_CLAMAV_ZIP_BYTES, remaining);
@@ -383,17 +418,25 @@ fn download_and_verify_clamav_zip_inner(
             Err(e) => {
                 drop(writer_slot);
                 let _ = fs::remove_file(dest_zip);
-                return Err(e);
+                return Err((host, total_sent, e));
             }
         };
 
         if matches!(header.status, 301 | 302 | 303 | 307 | 308) {
-            let loc = header
-                .header("location")
-                .ok_or_else(|| format!("HTTP {} redirect missing Location header", header.status))?;
-            let next = url
-                .join(loc.trim())
-                .map_err(|e| format!("invalid redirect Location `{loc}`: {e}"))?;
+            let loc = header.header("location").ok_or_else(|| {
+                (
+                    host.clone(),
+                    total_sent,
+                    format!("HTTP {} redirect missing Location header", header.status),
+                )
+            })?;
+            let next = url.join(loc.trim()).map_err(|e| {
+                (
+                    host.clone(),
+                    total_sent,
+                    format!("invalid redirect Location `{loc}`: {e}"),
+                )
+            })?;
             current_url = next.to_string();
             continue;
         }
@@ -401,16 +444,20 @@ fn download_and_verify_clamav_zip_inner(
         if header.status != 200 {
             drop(writer_slot);
             let _ = fs::remove_file(dest_zip);
-            return Err(format!("ClamAV download server returned HTTP {}", header.status));
+            return Err((
+                host,
+                total_sent,
+                format!("ClamAV download server returned HTTP {}", header.status),
+            ));
         }
 
         let Some(mut hw) = writer_slot else {
             let _ = fs::remove_file(dest_zip);
-            return Err("internal error: missing download writer".to_owned());
+            return Err((host, total_sent, "internal error: missing download writer".to_owned()));
         };
         if let Err(e) = hw.flush() {
             let _ = fs::remove_file(dest_zip);
-            return Err(format!("flush ClamAV zip failed: {e}"));
+            return Err((host, total_sent, format!("flush ClamAV zip failed: {e}")));
         }
         let HashingWriter { inner, hasher } = hw;
         drop(inner);
@@ -418,15 +465,19 @@ fn download_and_verify_clamav_zip_inner(
 
         if !constant_time_eq_ascii_hex(&actual_hex, expected_sha256) {
             let _ = fs::remove_file(dest_zip);
-            return Err(format!(
-                "ClamAV ZIP SHA-256 verification failed (expected {expected_sha256}, got {actual_hex}); aborted and deleted download"
+            return Err((
+                host,
+                total_sent,
+                format!(
+                    "ClamAV ZIP SHA-256 verification failed (expected {expected_sha256}, got {actual_hex}); aborted and deleted download"
+                ),
             ));
         }
         return Ok((host, total_sent));
     }
 
     let _ = fs::remove_file(dest_zip);
-    Err("ClamAV download exceeded maximum redirect hops".to_owned())
+    Err((last_host, total_sent, "ClamAV download exceeded maximum redirect hops".to_owned()))
 }
 
 struct ZipEntryMeta {
@@ -879,13 +930,28 @@ pub fn install_portable_clamav_stage1(
     ensure_dir_writable(parent)?;
 
     let temp_zip = parent.join(format!(".clamav-{CLAMAV_WIN_VERSION}-download.tmp"));
-    let (host, sent) = download_and_verify_clamav_zip(
+    let (host, sent) = match download_and_verify_clamav_zip_detailed(
         connector,
         CLAMAV_WIN_ZIP_URL,
         CLAMAV_WIN_ZIP_SHA256,
         &temp_zip,
         timeout,
-    )?;
+        false,
+    ) {
+        Ok(pair) => pair,
+        Err((err_host, err_sent, err_msg)) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::ManualUpdateCheck,
+                target_host: err_host,
+                reason: format!("Install portable ClamAV {CLAMAV_WIN_VERSION} failed: {err_msg}"),
+                bytes_sent: err_sent,
+                allowed: false,
+            });
+            return Err(err_msg);
+        }
+    };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,

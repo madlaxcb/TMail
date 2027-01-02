@@ -6,10 +6,11 @@ use crate::http_wire::{HttpReadLimits, read_http_response};
 use crate::tls::StrictTlsConnector;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
+use mail_core::EgressCategory;
 use mail_core::domain::{DnsConfig, DnsMode, ProxyConfig, ProxyMode};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use url::Url;
 use zeroize::Zeroizing;
@@ -18,14 +19,20 @@ const MAX_DNS_MSG_BYTES: usize = 65_535;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_DOH_BODY_BYTES: usize = 64 * 1024;
 
+/// Lock-free outbound egress audit callback invoked by custom DNS (`PlainUdp`/`DoT`/`DoH`)
+/// and proxy tunnel failures: `(category, target_host, reason, bytes_sent, allowed)`.
+pub type NetworkEgressSink =
+    Arc<dyn Fn(EgressCategory, &str, &str, u64, bool) + Send + Sync>;
+
 /// Runtime outbound transport bundle combining global proxy settings,
 /// decrypted in-memory proxy password (never logged or persisted in settings JSON),
-/// and custom/encrypted DNS configuration.
+/// custom/encrypted DNS configuration, and optional egress audit sink.
 #[derive(Clone, Default)]
 pub struct NetworkTransportConfig {
     pub proxy: ProxyConfig,
     pub proxy_password: Option<Zeroizing<String>>,
     pub dns: DnsConfig,
+    pub egress_sink: Option<NetworkEgressSink>,
 }
 
 impl std::fmt::Debug for NetworkTransportConfig {
@@ -37,6 +44,7 @@ impl std::fmt::Debug for NetworkTransportConfig {
                 &self.proxy_password.as_ref().map(|_| "[REDACTED]"),
             )
             .field("dns", &self.dns)
+            .field("has_egress_sink", &self.egress_sink.is_some())
             .finish()
     }
 }
@@ -47,6 +55,33 @@ impl NetworkTransportConfig {
             proxy,
             proxy_password: proxy_password.map(Zeroizing::new),
             dns,
+            egress_sink: None,
+        }
+    }
+
+    pub fn with_egress_sink(mut self, sink: NetworkEgressSink) -> Self {
+        self.egress_sink = Some(sink);
+        self
+    }
+
+    /// Returns a clone with `egress_sink` cleared (used by explicit diagnostic tests that record
+    /// their own detailed ledger row to avoid double-logging).
+    pub fn without_egress_sink(&self) -> Self {
+        let mut c = self.clone();
+        c.egress_sink = None;
+        c
+    }
+
+    pub(crate) fn emit_egress(
+        &self,
+        category: EgressCategory,
+        target_host: &str,
+        reason: &str,
+        bytes_sent: u64,
+        allowed: bool,
+    ) {
+        if let Some(sink) = &self.egress_sink {
+            sink(category, target_host, reason, bytes_sent, allowed);
         }
     }
 
@@ -233,23 +268,45 @@ pub(crate) fn connect_via_proxy(
     let proxy_host = cfg.proxy.host.trim();
     let proxy_port = cfg.proxy.port;
     // Never recurse through proxy when dialing the proxy server itself.
-    let mut sock = connect_direct_tcp(proxy_host, proxy_port, timeout, cfg, false)?;
-    match cfg.proxy.mode {
+    let mut sock = match connect_direct_tcp(proxy_host, proxy_port, timeout, cfg, false) {
+        Ok(s) => s,
+        Err(e) => {
+            cfg.emit_egress(
+                EgressCategory::DnsAndProxy,
+                &format!("{proxy_host}:{proxy_port}"),
+                &format!("Proxy connect failed for `{target_host}:{target_port}`: {e}"),
+                0,
+                false,
+            );
+            return Err(e);
+        }
+    };
+    let tunnel_res = match cfg.proxy.mode {
         ProxyMode::Http => http_connect_tunnel(
             &mut sock,
             target_host,
             target_port,
             cfg.proxy.username.as_deref(),
             cfg.proxy_password.as_deref().map(String::as_str),
-        )?,
+        ),
         ProxyMode::Socks5 => socks5_connect_tunnel(
             &mut sock,
             target_host,
             target_port,
             cfg.proxy.username.as_deref(),
             cfg.proxy_password.as_deref().map(String::as_str),
-        )?,
-        ProxyMode::Disabled => {}
+        ),
+        ProxyMode::Disabled => Ok(()),
+    };
+    if let Err(e) = tunnel_res {
+        cfg.emit_egress(
+            EgressCategory::DnsAndProxy,
+            &format!("{proxy_host}:{proxy_port}"),
+            &format!("Proxy tunnel failed for `{target_host}:{target_port}`: {e}"),
+            0,
+            false,
+        );
+        return Err(e);
     }
     Ok(sock)
 }
@@ -455,11 +512,12 @@ fn resolve_host_ips_direct(
         proxy: ProxyConfig::default(),
         proxy_password: None,
         dns: dns.clone(),
+        egress_sink: global_network_transport().egress_sink,
     };
     match dns.mode {
         DnsMode::System => resolve_system_addrs(host, port),
         DnsMode::PlainUdp => query_a_aaaa_via_fn(host, port, |qname, qtype, tx_id| {
-            let (pkt, _srv, _s, _r) = query_dns_plain_udp(qname, qtype, tx_id, dns, timeout)?;
+            let (pkt, _srv, _s, _r) = query_dns_wire_with_transport(qname, qtype, tx_id, &tmp_cfg, timeout)?;
             Ok(pkt)
         }),
         DnsMode::DoT | DnsMode::DoH => resolve_host_ips_encrypted(host, port, &tmp_cfg, timeout),
@@ -536,12 +594,45 @@ fn query_dns_wire_with_transport(
     cfg: &NetworkTransportConfig,
     timeout: Duration,
 ) -> Result<(Vec<u8>, String, u64, u64), String> {
-    match cfg.dns.mode {
-        DnsMode::System => Err("DnsMode::System does not use custom DNS wire transport".to_owned()),
-        DnsMode::PlainUdp => query_dns_plain_udp(qname, qtype, tx_id, &cfg.dns, timeout),
-        DnsMode::DoT => query_dns_dot(qname, qtype, tx_id, cfg, timeout),
-        DnsMode::DoH => query_dns_doh(qname, qtype, tx_id, cfg, timeout),
+    let (mode_label, res) = match cfg.dns.mode {
+        DnsMode::System => {
+            return Err("DnsMode::System does not use custom DNS wire transport".to_owned());
+        }
+        DnsMode::PlainUdp => (
+            "DNS UDP",
+            query_dns_plain_udp(qname, qtype, tx_id, &cfg.dns, timeout),
+        ),
+        DnsMode::DoT => ("DoT", query_dns_dot(qname, qtype, tx_id, cfg, timeout)),
+        DnsMode::DoH => ("DoH", query_dns_doh(qname, qtype, tx_id, cfg, timeout)),
+    };
+    match &res {
+        Ok((_pkt, srv, sent, _recv)) => {
+            cfg.emit_egress(
+                EgressCategory::DnsAndProxy,
+                srv,
+                &format!("{mode_label} query `{qname}` (qtype={qtype})"),
+                *sent,
+                true,
+            );
+        }
+        Err(err) => {
+            let srv = cfg
+                .dns
+                .servers
+                .first()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("custom-dns");
+            cfg.emit_egress(
+                EgressCategory::DnsAndProxy,
+                srv,
+                &format!("{mode_label} query `{qname}` failed: {err}"),
+                0,
+                false,
+            );
+        }
     }
+    res
 }
 
 fn query_dns_plain_tcp_fallback(
@@ -1045,7 +1136,7 @@ pub fn test_proxy_connectivity(
     Ok(started.elapsed().as_millis() as u64)
 }
 
-/// Tests configured DNS resolver latency by resolving `test_domain` (`A`/`AAAA`).
+/// Tests configured DNS resolution (`test_domain`) and returns `(ips, elapsed_ms, label)`.
 pub fn test_dns_resolution(
     cfg: &NetworkTransportConfig,
     test_domain: &str,
@@ -1058,7 +1149,8 @@ pub fn test_dns_resolution(
         DnsMode::DoT => format!("dot://{}", cfg.dns.servers.join(",")),
         DnsMode::DoH => cfg.dns.servers.join(","),
     };
-    let addrs = resolve_host_ips_with_transport(test_domain, 443, timeout, cfg)?;
+    let clean_cfg = cfg.without_egress_sink();
+    let addrs = resolve_host_ips_with_transport(test_domain, 443, timeout, &clean_cfg)?;
     let ips: Vec<String> = addrs.into_iter().map(|a| a.ip().to_string()).collect();
     Ok((ips, started.elapsed().as_millis() as u64, label))
 }
@@ -1114,6 +1206,7 @@ mod tests {
             },
             proxy_password: Some(Zeroizing::new("s3cr3t".to_owned())),
             dns: DnsConfig::default(),
+            egress_sink: None,
         };
         let mut s = connect_tcp_with_transport("imap.example.com", 993, Duration::from_secs(2), &cfg)
             .expect("http connect");
@@ -1172,6 +1265,7 @@ mod tests {
             },
             proxy_password: Some(Zeroizing::new("pw".to_owned())),
             dns: DnsConfig::default(),
+            egress_sink: None,
         };
         let mut s = connect_tcp_with_transport("mail.example.org", 993, Duration::from_secs(2), &cfg)
             .expect("socks5 connect");

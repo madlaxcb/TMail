@@ -3,12 +3,12 @@
 
 use crate::auth_results::evaluate_auth_results_for_sender;
 use crate::imap_wire::{ImapClient, ImapFetchedMetadata, ImapFolderListItem};
-use crate::oauth2::{OAuthProviderConfig, refresh_oauth_token};
+use crate::oauth2::{OAuthProviderConfig, refresh_oauth_token_detailed};
 use crate::tls::StrictTlsConnector;
 use mail_core::EgressCategory;
 use mail_core::domain::{
     AccountEndpointRecord, AttachmentRecord, AuthMode, FolderRecord, MessageRecord,
-    NotificationOutboxRecord, PendingAction, PendingActionKind, SyncFailureRecord,
+    PendingAction, PendingActionKind, SyncFailureRecord,
 };
 use mail_core::ledger::{AuthResultsVerdict, OutboundLedgerEntry};
 use mail_core::presentation::{AccountSyncState, FolderKind};
@@ -98,7 +98,7 @@ pub fn resolve_account_auth(
                 "outlook" => OAuthProviderConfig::outlook(client_id),
                 _ => OAuthProviderConfig::gmail(client_id, *testing_mode),
             };
-            match refresh_oauth_token(connector, &cfg, refresh_token, timeout) {
+            match refresh_oauth_token_detailed(connector, &cfg, refresh_token, timeout) {
                 Ok(receipt) => {
                     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
                         id: 0,
@@ -134,8 +134,17 @@ pub fn resolve_account_auth(
                     })
                 }
                 Err(err) => {
+                    let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                        id: 0,
+                        timestamp_ms: now_ms,
+                        category: EgressCategory::OAuth2,
+                        target_host: err.target_host,
+                        reason: format!("OAuth2 token refresh failed for {account_id}: {}", err.message),
+                        bytes_sent: err.bytes_sent,
+                        allowed: false,
+                    });
                     let _ = db.update_account_sync_state(account_id, AccountSyncState::NeedsReauth);
-                    Err(format!("OAuth2 refresh failed (re-auth required): {err}"))
+                    Err(format!("OAuth2 refresh failed (re-auth required): {}", err.message))
                 }
             }
         }
@@ -178,6 +187,15 @@ pub fn connect_authenticated_imap(
     ) {
         Ok(c) => c,
         Err(err) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host.clone(),
+                reason: format!("IMAP connect failed: {err}"),
+                bytes_sent: 0,
+                allowed: false,
+            });
             let _ = db.update_account_sync_state(account_id, AccountSyncState::Offline);
             return Err(err);
         }
@@ -195,6 +213,17 @@ pub fn connect_authenticated_imap(
         }
     };
     if let Err(err) = auth_res {
+        let sent = client.bytes_sent;
+        client.logout();
+        let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+            id: 0,
+            timestamp_ms: now_ms,
+            category: EgressCategory::MailTransport,
+            target_host: endpoint.imap_host.clone(),
+            reason: format!("IMAP authentication failed: {err}"),
+            bytes_sent: sent,
+            allowed: false,
+        });
         let _ = db.update_account_sync_state(account_id, AccountSyncState::NeedsReauth);
         return Err(err);
     }
@@ -358,6 +387,7 @@ fn sync_account_window_inner(
     let is_gmail = provider_id.eq_ignore_ascii_case("gmail")
         || client.capabilities.iter().any(|c| c == "X-GM-EXT-1");
 
+    let op_res: Result<(), String> = (|| {
     let remote_folders = client.list_folders()?;
     let mut synced_folders = Vec::new();
     for rf in remote_folders {
@@ -459,16 +489,57 @@ fn sync_account_window_inner(
 
         let (window_uids, rem) = fetch_latest_window_uids_safe(&mut client, sel.exists, batch_cap)?;
         report.backfill_remaining += rem;
-        let mut missing_uids = Vec::new();
-        for uid in window_uids {
-            if db.find_message_by_folder_uid(&folder.id, uid)?.is_none() {
-                missing_uids.push(uid);
+        let start_seq = sel
+            .exists
+            .saturating_sub(batch_cap as u32)
+            .saturating_add(1)
+            .max(1);
+        let mut auth_flags: std::collections::HashMap<u32, (bool, bool)> =
+            std::collections::HashMap::new();
+        let missing_uids = if sel.exists > 0 {
+            if let Ok(seq_uid_flags) = client.fetch_seq_range_uid_flags(start_seq, sel.exists) {
+                let mut pairs = Vec::with_capacity(seq_uid_flags.len());
+                for (_, uid, seen, flagged, has_flags) in seq_uid_flags {
+                    if has_flags {
+                        auth_flags.insert(uid, (seen, flagged));
+                        pairs.push((uid, seen, flagged));
+                    }
+                }
+                if !pairs.is_empty() {
+                    let rec = db.filter_missing_and_reconcile_flags(&folder.id, &pairs)?;
+                    rec.missing_uids
+                } else {
+                    let mut m = Vec::new();
+                    for uid in window_uids {
+                        if db.find_message_by_folder_uid(&folder.id, uid)?.is_none() {
+                            m.push(uid);
+                        }
+                    }
+                    m
+                }
+            } else {
+                let mut m = Vec::new();
+                for uid in window_uids {
+                    if db.find_message_by_folder_uid(&folder.id, uid)?.is_none() {
+                        m.push(uid);
+                    }
+                }
+                m
             }
-        }
+        } else {
+            Vec::new()
+        };
 
         for chunk in missing_uids.chunks(25) {
             let fetched = client.fetch_uid_metadata_batch(chunk, is_gmail)?;
-            for meta in fetched {
+            for mut meta in fetched {
+                if !meta.has_flags {
+                    if let Some(&(seen, flagged)) = auth_flags.get(&meta.uid) {
+                        meta.seen = seen;
+                        meta.flagged = flagged;
+                        meta.has_flags = true;
+                    }
+                }
                 let dedup = persist_fetched_metadata(
                     db,
                     account_id,
@@ -485,20 +556,41 @@ fn sync_account_window_inner(
         }
         db.recompute_folder_counts(&folder.id)?;
     }
+    Ok(())
+    })();
 
     let bytes_sent = client.bytes_sent;
     client.logout();
-    db.record_ledger_entry(&OutboundLedgerEntry {
-        id: 0,
-        timestamp_ms: now_ms,
-        category: EgressCategory::MailTransport,
-        target_host: endpoint.imap_host,
-        reason: format!("IMAP windowed sync ({} metadata)", report.metadata_upserted),
-        bytes_sent,
-        allowed: true,
-    })?;
-    db.update_account_sync_state(account_id, AccountSyncState::Synced)?;
-    Ok(report)
+    match op_res {
+        Ok(()) => {
+            db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("IMAP windowed sync ({} metadata)", report.metadata_upserted),
+                bytes_sent,
+                allowed: true,
+            })?;
+            db.update_account_sync_state(account_id, AccountSyncState::Synced)?;
+            Ok(report)
+        }
+        Err(err) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!(
+                    "IMAP windowed sync failed ({} metadata): {err}",
+                    report.metadata_upserted
+                ),
+                bytes_sent,
+                allowed: false,
+            });
+            Err(err)
+        }
+    }
 }
 
 /// On-demand windowed metadata sync for a single mailbox folder (e.g. `Archive`, `Drafts`,
@@ -529,69 +621,97 @@ pub fn sync_single_folder_window(
         || client.capabilities.iter().any(|c| c == "X-GM-EXT-1");
 
     let mut report = WindowSyncReport::default();
-    let sel = match client.select_folder(&folder.remote_name) {
-        Ok(s) => s,
-        Err(_) => {
-            client.logout();
-            return Ok(report);
+    let op_res: Result<bool, String> = (|| {
+        let sel = match client.select_folder(&folder.remote_name) {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        if folder.uid_validity != 0
+            && sel.uid_validity != 0
+            && sel.uid_validity != folder.uid_validity
+        {
+            let _ = db.invalidate_folder_uids(&folder.id, sel.uid_validity)?;
+            report.uidvalidity_resets += 1;
         }
-    };
-    if folder.uid_validity != 0 && sel.uid_validity != 0 && sel.uid_validity != folder.uid_validity
-    {
-        let _ = db.invalidate_folder_uids(&folder.id, sel.uid_validity)?;
-        report.uidvalidity_resets += 1;
-    }
-    let mut updated_folder = folder.clone();
-    updated_folder.uid_validity = sel.uid_validity;
-    updated_folder.uid_next = sel.uid_next;
-    updated_folder.highest_modseq = sel.highest_modseq;
-    db.upsert_folder(&updated_folder)?;
+        let mut updated_folder = folder.clone();
+        updated_folder.uid_validity = sel.uid_validity;
+        updated_folder.uid_next = sel.uid_next;
+        updated_folder.highest_modseq = sel.highest_modseq;
+        db.upsert_folder(&updated_folder)?;
 
-    let batch_cap = window_size.clamp(1, 500);
-    let (window_uids, rem) = fetch_latest_window_uids_safe(&mut client, sel.exists, batch_cap)?;
-    report.backfill_remaining += rem;
-    let mut missing_uids = Vec::new();
-    for uid in window_uids {
-        if db.find_message_by_folder_uid(&folder.id, uid)?.is_none() {
-            missing_uids.push(uid);
-        }
-    }
-
-    for chunk in missing_uids.chunks(25) {
-        let fetched = client.fetch_uid_metadata_batch(chunk, is_gmail)?;
-        for meta in fetched {
-            let dedup = persist_fetched_metadata(
-                db,
-                account_id,
-                &folder.id,
-                &provider_id,
-                &meta,
-                now_ms,
-            )?;
-            if dedup {
-                report.deduplicated_gm_msgid += 1;
+        let batch_cap = window_size.clamp(1, 500);
+        let (window_uids, rem) = fetch_latest_window_uids_safe(&mut client, sel.exists, batch_cap)?;
+        report.backfill_remaining += rem;
+        let mut missing_uids = Vec::new();
+        for uid in window_uids {
+            if db.find_message_by_folder_uid(&folder.id, uid)?.is_none() {
+                missing_uids.push(uid);
             }
-            report.metadata_upserted += 1;
         }
-    }
-    db.recompute_folder_counts(&folder.id)?;
-    report.folders_synced = 1;
+
+        for chunk in missing_uids.chunks(25) {
+            let fetched = client.fetch_uid_metadata_batch(chunk, is_gmail)?;
+            for meta in fetched {
+                let dedup = persist_fetched_metadata(
+                    db,
+                    account_id,
+                    &folder.id,
+                    &provider_id,
+                    &meta,
+                    now_ms,
+                )?;
+                if dedup {
+                    report.deduplicated_gm_msgid += 1;
+                }
+                report.metadata_upserted += 1;
+            }
+        }
+        db.recompute_folder_counts(&folder.id)?;
+        report.folders_synced = 1;
+        Ok(true)
+    })();
 
     let bytes_sent = client.bytes_sent;
     client.logout();
-    db.record_ledger_entry(&OutboundLedgerEntry {
-        id: 0,
-        timestamp_ms: now_ms,
-        category: EgressCategory::MailTransport,
-        target_host: endpoint.imap_host,
-        reason: format!(
-            "IMAP single-folder sync `{}` ({} metadata)",
-            folder.remote_name, report.metadata_upserted
-        ),
-        bytes_sent,
-        allowed: true,
-    })?;
-    Ok(report)
+    match op_res {
+        Ok(selected) => {
+            db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: if selected {
+                    format!(
+                        "IMAP single-folder sync `{}` ({} metadata)",
+                        folder.remote_name, report.metadata_upserted
+                    )
+                } else {
+                    format!(
+                        "IMAP single-folder sync `{}` (folder unavailable/skipped)",
+                        folder.remote_name
+                    )
+                },
+                bytes_sent,
+                allowed: selected,
+            })?;
+            Ok(report)
+        }
+        Err(err) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!(
+                    "IMAP single-folder sync `{}` failed: {err}",
+                    folder.remote_name
+                ),
+                bytes_sent,
+                allowed: false,
+            });
+            Err(err)
+        }
+    }
 }
 
 /// Fetches older historical metadata strictly below the minimum already-cached UID.
@@ -615,35 +735,55 @@ pub fn backfill_older_window(
         connect_authenticated_imap(db, connector, oauth_key, account_id, now_ms, timeout)?;
     let is_gmail = provider_id.eq_ignore_ascii_case("gmail")
         || client.capabilities.iter().any(|c| c == "X-GM-EXT-1");
-    let sel = client.select_folder(&folder.remote_name)?;
-    let older_uids = fetch_older_uids_safe(
-        &mut client,
-        sel.exists,
-        min_uid,
-        page_size.clamp(1, 200),
-    )?;
-
     let mut count = 0usize;
-    for chunk in older_uids.chunks(50) {
-        let metas = client.fetch_uid_metadata_batch(chunk, is_gmail)?;
-        for meta in metas {
-            let _ = persist_fetched_metadata(db, account_id, folder_id, &provider_id, &meta, now_ms)?;
-            count += 1;
+    let op_res: Result<(), String> = (|| {
+        let sel = client.select_folder(&folder.remote_name)?;
+        let older_uids = fetch_older_uids_safe(
+            &mut client,
+            sel.exists,
+            min_uid,
+            page_size.clamp(1, 200),
+        )?;
+
+        for chunk in older_uids.chunks(50) {
+            let metas = client.fetch_uid_metadata_batch(chunk, is_gmail)?;
+            for meta in metas {
+                let _ =
+                    persist_fetched_metadata(db, account_id, folder_id, &provider_id, &meta, now_ms)?;
+                count += 1;
+            }
         }
-    }
-    db.recompute_folder_counts(folder_id)?;
+        db.recompute_folder_counts(folder_id)?;
+        Ok(())
+    })();
     let bytes_sent = client.bytes_sent;
     client.logout();
-    db.record_ledger_entry(&OutboundLedgerEntry {
-        id: 0,
-        timestamp_ms: now_ms,
-        category: EgressCategory::MailTransport,
-        target_host: endpoint.imap_host,
-        reason: format!("IMAP historical backfill ({count} older headers)"),
-        bytes_sent,
-        allowed: true,
-    })?;
-    Ok(count)
+    match op_res {
+        Ok(()) => {
+            db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("IMAP historical backfill ({count} older headers)"),
+                bytes_sent,
+                allowed: true,
+            })?;
+            Ok(count)
+        }
+        Err(err) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("IMAP historical backfill failed ({count} headers): {err}"),
+                bytes_sent,
+                allowed: false,
+            });
+            Err(err)
+        }
+    }
 }
 
 /// Downloads a single message's raw RFC5322 bytes on demand into the AEAD BlobStore.
@@ -674,23 +814,42 @@ pub fn fetch_message_raw_on_demand(
 
     let (mut client, endpoint, _) =
         connect_authenticated_imap(db, connector, oauth_key, account_id, now_ms, timeout)?;
-    let _ = client.select_folder(&folder.remote_name)?;
-    let raw_bytes = client.fetch_uid_raw_eml(uid)?;
-    let receipt = blobs.put_blob(account_id, BlobKind::RawMessage, &raw_bytes)?;
-    db.update_message_raw_blob(message_id, &receipt.uuid, None)?;
+    let op_res: Result<String, String> = (|| {
+        let _ = client.select_folder(&folder.remote_name)?;
+        let raw_bytes = client.fetch_uid_raw_eml(uid)?;
+        let receipt = blobs.put_blob(account_id, BlobKind::RawMessage, &raw_bytes)?;
+        db.update_message_raw_blob(message_id, &receipt.uuid, None)?;
+        Ok(receipt.uuid)
+    })();
 
     let bytes_sent = client.bytes_sent;
     client.logout();
-    db.record_ledger_entry(&OutboundLedgerEntry {
-        id: 0,
-        timestamp_ms: now_ms,
-        category: EgressCategory::MailTransport,
-        target_host: endpoint.imap_host,
-        reason: format!("On-demand BODY.PEEK[] fetch for UID {uid}"),
-        bytes_sent,
-        allowed: true,
-    })?;
-    Ok(receipt.uuid)
+    match op_res {
+        Ok(uuid) => {
+            db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("On-demand BODY.PEEK[] fetch for UID {uid}"),
+                bytes_sent,
+                allowed: true,
+            })?;
+            Ok(uuid)
+        }
+        Err(err) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("On-demand BODY.PEEK[] fetch failed for UID {uid}: {err}"),
+                bytes_sent,
+                allowed: false,
+            });
+            Err(err)
+        }
+    }
 }
 
 /// Executes an explicit user-triggered server-side `UID SEARCH` and logs egress.
@@ -714,21 +873,39 @@ pub fn manual_server_imap_search(
         .ok_or_else(|| format!("folder `{folder_id}` not found"))?;
     let (mut client, endpoint, _) =
         connect_authenticated_imap(db, connector, oauth_key, account_id, now_ms, timeout)?;
-    let _ = client.select_folder(&folder.remote_name)?;
-    let criteria = format!("OR SUBJECT \"{clean}\" BODY \"{clean}\"");
-    let uids = client.uid_search(&criteria)?;
+    let op_res: Result<Vec<u32>, String> = (|| {
+        let _ = client.select_folder(&folder.remote_name)?;
+        let criteria = format!("OR SUBJECT \"{clean}\" BODY \"{clean}\"");
+        client.uid_search(&criteria)
+    })();
     let bytes_sent = client.bytes_sent;
     client.logout();
-    db.record_ledger_entry(&OutboundLedgerEntry {
-        id: 0,
-        timestamp_ms: now_ms,
-        category: EgressCategory::MailTransport,
-        target_host: endpoint.imap_host,
-        reason: "Manual IMAP SEARCH query (user-initiated)".to_owned(),
-        bytes_sent,
-        allowed: true,
-    })?;
-    Ok(uids)
+    match op_res {
+        Ok(uids) => {
+            db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("Manual IMAP SEARCH query ({} hits)", uids.len()),
+                bytes_sent,
+                allowed: true,
+            })?;
+            Ok(uids)
+        }
+        Err(err) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("Manual IMAP SEARCH query failed: {err}"),
+                bytes_sent,
+                allowed: false,
+            });
+            Err(err)
+        }
+    }
 }
 
 /// Runs a single bounded IMAP `IDLE` watch cycle on `INBOX` when opt-in auto-sync is enabled.
@@ -763,29 +940,47 @@ pub fn watch_inbox_idle_once(
         return Ok(IdleWatchOutcome::IdleNotSupported);
     }
 
-    let _ = client.select_folder("INBOX")?;
-    let saw_exists = client.idle_once(idle_timeout)?;
+    let op_res: Result<bool, String> = (|| {
+        let _ = client.select_folder("INBOX")?;
+        client.idle_once(idle_timeout)
+    })();
     let bytes_sent = client.bytes_sent;
     client.logout();
-    db.record_ledger_entry(&OutboundLedgerEntry {
-        id: 0,
-        timestamp_ms: now_ms,
-        category: EgressCategory::MailTransport,
-        target_host: endpoint.imap_host,
-        reason: if saw_exists {
-            "IMAP IDLE push (new mail EXISTS)".to_owned()
-        } else {
-            "IMAP IDLE keepalive window".to_owned()
-        },
-        bytes_sent,
-        allowed: true,
-    })?;
-    let _ = db.update_account_sync_state(account_id, AccountSyncState::Synced);
-    Ok(if saw_exists {
-        IdleWatchOutcome::NewMailDetected
-    } else {
-        IdleWatchOutcome::TimedOut
-    })
+    match op_res {
+        Ok(saw_exists) => {
+            db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: if saw_exists {
+                    "IMAP IDLE push (new mail EXISTS)".to_owned()
+                } else {
+                    "IMAP IDLE keepalive window".to_owned()
+                },
+                bytes_sent,
+                allowed: true,
+            })?;
+            let _ = db.update_account_sync_state(account_id, AccountSyncState::Synced);
+            Ok(if saw_exists {
+                IdleWatchOutcome::NewMailDetected
+            } else {
+                IdleWatchOutcome::TimedOut
+            })
+        }
+        Err(err) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::MailTransport,
+                target_host: endpoint.imap_host,
+                reason: format!("IMAP IDLE watch failed: {err}"),
+                bytes_sent,
+                allowed: false,
+            });
+            Err(err)
+        }
+    }
 }
 
 fn persist_fetched_metadata(
@@ -804,7 +999,28 @@ fn persist_fetched_metadata(
             dedup = true;
         }
     }
+    let write = build_synced_write_from_meta(
+        db,
+        account_id,
+        folder_id,
+        provider_id,
+        meta,
+        existing_blob,
+        now_ms,
+    )?;
+    db.ingest_synced_metadata_batch(folder_id, &[write], None, true, now_ms)?;
+    Ok(dedup)
+}
 
+pub(crate) fn build_synced_write_from_meta(
+    db: &MailDatabase,
+    account_id: &str,
+    folder_id: &str,
+    provider_id: &str,
+    meta: &ImapFetchedMetadata,
+    existing_blob: Option<String>,
+    now_ms: i64,
+) -> Result<mail_storage::db::SyncedMessageWrite, String> {
     let sender_domain = meta
         .sender_address
         .rsplit_once('@')
@@ -830,7 +1046,6 @@ fn persist_fetched_metadata(
     };
 
     let msg_id = format!("{folder_id}-uid-{}", meta.uid);
-
     let thread_id = db.resolve_thread_id(
         account_id,
         meta.gm_thrid,
@@ -839,7 +1054,6 @@ fn persist_fetched_metadata(
         meta.references_header.as_deref(),
         &msg_id,
     )?;
-
     let mime_json = serde_json::to_string(&meta.mime_plan).ok();
     let date_ms = if meta.date_epoch_ms == 0 {
         now_ms
@@ -883,13 +1097,12 @@ fn persist_fetched_metadata(
         raw_blob_uuid: existing_blob,
         reparse_version: 1,
     };
-    db.upsert_message(&msg, &preview)?;
 
+    let mut attachments = Vec::new();
     if meta.has_attachments {
-        let mut att_recs = Vec::new();
         for p in &meta.mime_plan.parts {
             if p.is_attachment {
-                att_recs.push(AttachmentRecord {
+                attachments.push(AttachmentRecord {
                     id: format!("{msg_id}-{}", p.part_id),
                     message_id: msg_id.clone(),
                     part_id: p.part_id.clone(),
@@ -912,22 +1125,13 @@ fn persist_fetched_metadata(
                 });
             }
         }
-        if !att_recs.is_empty() {
-            db.upsert_attachments(&att_recs)?;
-        }
     }
 
-    if !meta.seen {
-        let _ = db.enqueue_notification(&NotificationOutboxRecord {
-            id: format!("notif-{msg_id}"),
-            account_id: account_id.to_owned(),
-            message_id: msg_id,
-            dispatched: false,
-            created_at_ms: now_ms,
-        });
-    }
-
-    Ok(dedup)
+    Ok(mail_storage::db::SyncedMessageWrite {
+        msg,
+        preview_body: preview,
+        attachments,
+    })
 }
 
 fn replay_pending_action(

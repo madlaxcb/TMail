@@ -132,6 +132,11 @@ table { max-width: 100%; }
 img { max-width: 100%; height: auto; }
 pre { white-space: pre-wrap; }
 a { color: rgb(37, 99, 235); }
+[data-tmail-display="table-cell"] { display: table-cell !important; }
+[data-tmail-display="table-row"] { display: table-row !important; }
+[data-tmail-display="table-row-group"] { display: table-row-group !important; }
+[data-tmail-display="table-header-group"] { display: table-header-group !important; }
+[data-tmail-display="table-footer-group"] { display: table-footer-group !important; }
 "#;
 
 static MAIL_UA_SHEET: LazyLock<UserAgentStylesheet> =
@@ -153,6 +158,11 @@ table { max-width: 100%; }
 img { max-width: 100%; height: auto; }
 pre { white-space: pre-wrap; }
 a { color: rgb(120, 172, 255); }
+[data-tmail-display="table-cell"] { display: table-cell !important; }
+[data-tmail-display="table-row"] { display: table-row !important; }
+[data-tmail-display="table-row-group"] { display: table-row-group !important; }
+[data-tmail-display="table-header-group"] { display: table-header-group !important; }
+[data-tmail-display="table-footer-group"] { display: table-footer-group !important; }
 "#;
 
 static MAIL_UA_DARK_SHEET: LazyLock<UserAgentStylesheet> =
@@ -766,6 +776,114 @@ fn enhance_sanitized_html_for_interaction(html: &str) -> String {
     out
 }
 
+fn canonical_table_display_for_tag(tag: &str) -> Option<&'static str> {
+    match tag {
+        "td" | "th" => Some("table-cell"),
+        "tr" => Some("table-row"),
+        "tbody" => Some("table-row-group"),
+        "thead" => Some("table-header-group"),
+        "tfoot" => Some("table-footer-group"),
+        _ => None,
+    }
+}
+
+fn is_valid_blitz_table_descendant_display(display: &str) -> bool {
+    matches!(
+        display.trim(),
+        "table-row-group"
+            | "table-header-group"
+            | "table-footer-group"
+            | "table-row"
+            | "table-cell"
+            | "table-column-group"
+            | "table-column"
+            | "contents"
+    )
+}
+
+/// Repairs CSS responsive email patterns (e.g. `leemunroe` `<td style="display: block">`,
+/// `<tr style="display: flex">`, `<tbody style="display: block">`) that trigger
+/// `blitz-dom`'s `collect_table_cells` bug (`table.rs:738-764`) where non-table-display
+/// descendants inside a `display: table` are silently dropped from layout and paint.
+///
+/// Strictly preserves `display: none` so hidden preheaders and anti-tracking blocks stay hidden.
+/// Because `ammonia` strips untrusted `data-*` attributes, only this trusted post-resolve pass
+/// can stamp `data-tmail-display`, which matches UA `!important` rules to beat author `!important`.
+fn heal_blitz_table_display_conflicts(doc: &mut HtmlDocument) -> bool {
+    let Ok(table_ids) = doc.query_selector_all("table") else {
+        return false;
+    };
+    let mut fixes: Vec<(blitz_dom::NodeId, &'static str)> = Vec::new();
+    let mut seen_fix = std::collections::HashSet::new();
+    for table_id in table_ids {
+        let tbl_disp = doc.resolved_style_value(table_id, "display");
+        if tbl_disp != "table" && tbl_disp != "inline-table" {
+            continue;
+        }
+        let mut stack: Vec<blitz_dom::NodeId> = doc
+            .get_node(table_id)
+            .map(|n| n.children.iter().copied().rev().collect())
+            .unwrap_or_default();
+        let mut visited = 0usize;
+        while let Some(cid) = stack.pop() {
+            visited += 1;
+            if visited > 2048 {
+                break;
+            }
+            let Some(node) = doc.get_node(cid) else {
+                continue;
+            };
+            let Some(el) = node.element_data() else {
+                continue;
+            };
+            let tag = (&*el.name.local).to_ascii_lowercase();
+            let disp = doc.resolved_style_value(cid, "display");
+            if disp == "none" {
+                continue;
+            }
+            if let Some(canonical) = canonical_table_display_for_tag(&tag) {
+                if !is_valid_blitz_table_descendant_display(&disp) {
+                    if seen_fix.insert(cid) {
+                        fixes.push((cid, canonical));
+                    }
+                    // A healed cell forms a fresh layout context; nested tables are checked in outer loop.
+                    if canonical != "table-cell" {
+                        if let Some(n) = doc.get_node(cid) {
+                            stack.extend(n.children.iter().copied().rev());
+                        }
+                    }
+                } else if disp != "table-cell" {
+                    if let Some(n) = doc.get_node(cid) {
+                        stack.extend(n.children.iter().copied().rev());
+                    }
+                }
+            } else if disp == "contents"
+                || matches!(
+                    disp.as_str(),
+                    "table-row-group" | "table-header-group" | "table-footer-group" | "table-row"
+                )
+            {
+                if let Some(n) = doc.get_node(cid) {
+                    stack.extend(n.children.iter().copied().rev());
+                }
+            }
+        }
+    }
+    if fixes.is_empty() {
+        return false;
+    }
+    let attr_name = blitz_dom::QualName::new(
+        None,
+        blitz_dom::ns!(),
+        blitz_dom::LocalName::from("data-tmail-display"),
+    );
+    let mut mutator = doc.mutate();
+    for (node_id, canonical) in fixes {
+        mutator.set_attribute(node_id, attr_name.clone(), canonical);
+    }
+    true
+}
+
 fn host_mismatch_or_homograph(href: &str, display_text: &str) -> (bool, bool) {
     let Ok(url) = Url::parse(href.trim()) else {
         return (false, false);
@@ -968,10 +1086,19 @@ pub fn render_stage2_tiles_with_assets(
     );
 
     doc.resolve_at_time_origin();
+    // Heal responsive `<td/tr/tbody style="display:block|flex|...">` overrides inside
+    // `display: table` before Blitz silently drops those subtrees in `collect_table_cells`.
+    if heal_blitz_table_display_conflicts(&mut doc) {
+        let prev_inc = doc.incremental_layout();
+        doc.set_incremental_layout(false);
+        doc.resolve_at_frame_time();
+        doc.set_incremental_layout(prev_inc);
+    }
     // Run follow-up passes so synchronous in-memory `cid:` image responses triggered during
     // `flush_pending_style_images()` and `<img>` construction are drained, applied, and laid out.
-    doc.resolve_at_frame_time();
-    doc.resolve_at_frame_time();
+    for _ in 0..4 {
+        doc.resolve_at_frame_time();
+    }
     doc.set_viewport_scroll(Point { x: 0.0, y: 0.0 });
 
     let css_height = doc

@@ -140,7 +140,7 @@ impl TmailShell {
                         .vault
                         .list_quarantined_attachments()
                         .unwrap_or_default();
-                    this.ledger_entries = this.vault.recent_ledger_entries(40).unwrap_or_default();
+                    this.refresh_outbound_ledger();
                     this.whitelist_rules = this.vault.list_remote_whitelist().unwrap_or_default();
                     this.active_tab = ActiveTab::SecurityCenter;
                     this.schedule_idle_reclaim(cx);
@@ -201,8 +201,7 @@ impl TmailShell {
                     self.active_tab == ActiveTab::Settings,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_tab = ActiveTab::Settings;
-                    cx.notify();
+                    this.open_settings_tab(cx);
                 })),
             )
     }
@@ -210,22 +209,9 @@ impl TmailShell {
     pub(crate) fn render_sidebar(&self, p: &TmailPalette, cx: &mut Context<Self>) -> Div {
         let lang = self.settings.language;
         let mut col = div()
-            .id("sidebar-scroll")
-            .overflow_y_scroll()
-            .track_scroll(&self.sidebar_scroll_handle)
             .w_full()
-            .h_full()
             .p(p.sp(10.0))
             .pr(p.sp(18.0))
-            .bg(p.sidebar)
-            .border_r_1()
-            .when(self.keyboard_focus_visible && self.focus_region == FocusRegion::Sidebar, |d| {
-                d.border_l_2().border_color(p.accent)
-            })
-            .when(
-                !(self.keyboard_focus_visible && self.focus_region == FocusRegion::Sidebar),
-                |d| d.border_color(p.border_subtle),
-            )
             .flex()
             .flex_col()
             .gap(p.sp(10.0))
@@ -234,6 +220,7 @@ impl TmailShell {
                     .id("btn-sidebar-new-email")
                     .w_full()
                     .h(p.sp(36.0))
+                    .flex_shrink_0()
                     .rounded(p.r_md)
                     .bg(p.accent)
                     .flex()
@@ -252,7 +239,9 @@ impl TmailShell {
             )
             .child(
                 div()
+                    .w_full()
                     .h(p.sp(32.0))
+                    .flex_shrink_0()
                     .px(p.sp(8.0))
                     .rounded(p.r_md)
                     .bg(p.subtle_fill)
@@ -976,11 +965,29 @@ impl TmailShell {
             }
         }
 
+        let scroll_box = div()
+            .id("sidebar-scroll")
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll_handle)
+            .w_full()
+            .h_full()
+            .bg(p.sidebar)
+            .border_r_1()
+            .when(
+                self.keyboard_focus_visible && self.focus_region == FocusRegion::Sidebar,
+                |d| d.border_l_2().border_color(p.accent),
+            )
+            .when(
+                !(self.keyboard_focus_visible && self.focus_region == FocusRegion::Sidebar),
+                |d| d.border_color(p.border_subtle),
+            )
+            .child(col);
+
         div()
             .relative()
             .w_full()
             .h_full()
-            .child(col)
+            .child(scroll_box)
             .child(
                 gpui_component::scroll::Scrollbar::vertical(&self.sidebar_scroll_handle),
             )

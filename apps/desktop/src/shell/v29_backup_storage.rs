@@ -51,6 +51,7 @@ pub(crate) struct V29BackupStorageState {
     // Data dir, logging, cache & reset state
     pub data_overview: DataDirOverview,
     pub log_dir_input: Entity<InputState>,
+    pub rimg_cache_max_mib_input: Entity<InputState>,
     pub maintenance_busy: bool,
     pub maintenance_note: Option<(BadgeTone, String)>,
     pub cache_also_clear_logs: bool,
@@ -65,6 +66,7 @@ pub(crate) struct V29BackupStorageState {
 impl V29BackupStorageState {
     pub(crate) fn new(
         bk: &BackupConfig,
+        rimg_cache_max_mib: u32,
         data_overview: DataDirOverview,
         window: &mut Window,
         cx: &mut Context<TmailShell>,
@@ -91,6 +93,7 @@ impl V29BackupStorageState {
         let backup_passphrase_input = mk(String::new(), "Min 10 chars (optional if saved)", true, window, cx);
         let log_dir_init = data_overview.log_dir.to_string_lossy().into_owned();
         let log_dir_input = mk(log_dir_init, "Custom log directory", false, window, cx);
+        let rimg_cache_max_mib_input = mk(rimg_cache_max_mib.to_string(), "128", false, window, cx);
         let factory_reset_confirm_input = mk(String::new(), "RESET", false, window, cx);
 
         Self {
@@ -116,6 +119,7 @@ impl V29BackupStorageState {
             snapshots_note: None,
             data_overview,
             log_dir_input,
+            rimg_cache_max_mib_input,
             maintenance_busy: false,
             maintenance_note: None,
             cache_also_clear_logs: false,
@@ -352,6 +356,7 @@ impl TmailShell {
                         shell.status_note = msg;
                     }
                 }
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -448,6 +453,7 @@ impl TmailShell {
                         shell.status_note = msg;
                     }
                 }
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -504,6 +510,7 @@ impl TmailShell {
                         ));
                     }
                 }
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -562,6 +569,7 @@ impl TmailShell {
                         shell.v29.snapshots_note = Some((BadgeTone::Danger, e));
                     }
                 }
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -599,6 +607,7 @@ impl TmailShell {
                         shell.v29.snapshots_note = Some((BadgeTone::Danger, e));
                     }
                 }
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -664,6 +673,7 @@ impl TmailShell {
                         ));
                     }
                 }
+                shell.refresh_outbound_ledger();
                 cx.notify();
             });
         })
@@ -671,8 +681,7 @@ impl TmailShell {
     }
 
     pub(crate) fn refresh_data_dir_overview(&mut self, cx: &mut Context<Self>) {
-        self.v29.data_overview = self.vault.data_dir_overview();
-        cx.notify();
+        self.refresh_settings_storage_async(cx);
     }
 
     pub(crate) fn migrate_data_dir_via_dialog(&mut self, cx: &mut Context<Self>) {
@@ -851,18 +860,20 @@ impl TmailShell {
                     Ok(rep) => {
                         let msg = if lang.is_zh() {
                             format!(
-                                "缓存清理完成！释放 {}（临时文件 {} 个、孤儿块 {} 个、日志 {} 个）。邮件与账户完好无损。",
+                                "缓存清理完成！释放 {}（临时文件 {} 个、孤儿块 {} 个、远图 {} 张、日志 {} 个）。邮件与账户完好无损。",
                                 fmt_size(rep.total_bytes_freed()),
                                 rep.tmp_files_removed,
                                 rep.orphan_blobs_removed,
+                                rep.remote_images_removed,
                                 rep.log_files_removed,
                             )
                         } else {
                             format!(
-                                "Caches cleared! Freed {} ({} temp, {} orphan blobs, {} logs). Mail & accounts untouched.",
+                                "Caches cleared! Freed {} ({} temp, {} orphan blobs, {} remote images, {} logs). Mail & accounts untouched.",
                                 fmt_size(rep.total_bytes_freed()),
                                 rep.tmp_files_removed,
                                 rep.orphan_blobs_removed,
+                                rep.remote_images_removed,
                                 rep.log_files_removed,
                             )
                         };
@@ -873,6 +884,120 @@ impl TmailShell {
                         shell.v29.maintenance_note = Some((BadgeTone::Danger, e));
                     }
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_remote_image_cache_quota(
+        &mut self,
+        max_mib_override: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parsed = max_mib_override.or_else(|| {
+            self.v29
+                .rimg_cache_max_mib_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u32>()
+                .ok()
+        });
+        let Some(raw_mib) = parsed else {
+            self.v29.maintenance_note = Some((
+                BadgeTone::Warning,
+                tr(
+                    self.settings.language,
+                    "Please enter a valid number in MiB (16 - 10240).",
+                    "请输入有效的容量数值（MiB，范围 16 - 10240）。",
+                )
+                .to_owned(),
+            ));
+            cx.notify();
+            return;
+        };
+        let clamped = raw_mib.clamp(
+            mail_app_host::storage_bridge::MIN_REMOTE_IMAGE_CACHE_MIB,
+            mail_app_host::storage_bridge::MAX_REMOTE_IMAGE_CACHE_MIB,
+        );
+        self.v29.rimg_cache_max_mib_input.update(cx, |st, cx| {
+            st.set_value(clamped.to_string(), window, cx);
+        });
+        self.settings.remote_image_cache_max_mib = clamped;
+        let _ = self.vault.save_settings(&self.settings);
+        let vault = self.vault.clone();
+        cx.spawn(async move |this, cx| {
+            let trimmed = cx
+                .background_executor()
+                .spawn(async move { vault.enforce_remote_image_cache_quota(clamped) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.v29.data_overview = shell.vault.data_dir_overview();
+                let lang = shell.settings.language;
+                shell.v29.maintenance_note = Some(match trimmed {
+                    Ok((evicted, freed)) if evicted > 0 => (
+                        BadgeTone::Success,
+                        if lang.is_zh() {
+                            format!(
+                                "远图缓存桶上限已设为 {clamped} MiB，并按 LRU 淘汰 {evicted} 张旧图（释放 {}）。",
+                                fmt_size(freed)
+                            )
+                        } else {
+                            format!(
+                                "Remote image bucket cap set to {clamped} MiB; LRU evicted {evicted} image(s) (freed {}).",
+                                fmt_size(freed)
+                            )
+                        },
+                    ),
+                    Ok(_) => (
+                        BadgeTone::Success,
+                        if lang.is_zh() {
+                            format!("远图缓存桶上限已更新为 {clamped} MiB。")
+                        } else {
+                            format!("Remote image bucket cap updated to {clamped} MiB.")
+                        },
+                    ),
+                    Err(e) => (BadgeTone::Danger, e),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_remote_image_bucket_async(&mut self, cx: &mut Context<Self>) {
+        if self.v29.maintenance_busy {
+            return;
+        }
+        self.v29.maintenance_busy = true;
+        self.cached_remote_image_urls.clear();
+        self.render_cache.clear();
+        let vault = self.vault.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { vault.clear_remote_image_cache_all() })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.v29.maintenance_busy = false;
+                shell.v29.data_overview = shell.vault.data_dir_overview();
+                let lang = shell.settings.language;
+                shell.v29.maintenance_note = Some(match res {
+                    Ok((n, b)) => (
+                        BadgeTone::Success,
+                        if lang.is_zh() {
+                            format!("已清空独立远图缓存桶：{n} 张图片（释放 {}）。", fmt_size(b))
+                        } else {
+                            format!(
+                                "Cleared remote image bucket: {n} image(s) (freed {}).",
+                                fmt_size(b)
+                            )
+                        },
+                    ),
+                    Err(e) => (BadgeTone::Danger, e),
+                });
                 cx.notify();
             });
         })
@@ -1782,6 +1907,132 @@ impl TmailShell {
                                 ),
                         )
                     }),
+            )
+            // Dedicated Encrypted Remote Image Cache Bucket
+            .child(
+                div()
+                    .pt(p.sp(8.0))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(p.sp(6.0))
+                    .child(
+                        div()
+                            .text_size(p.sp(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(tr(
+                                lang,
+                                "Remote Image Cache Bucket (Dedicated & Encrypted)",
+                                "独立加密远图缓存桶（绑定邮件，删信删图）",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.sp(11.0))
+                            .text_color(p.text_secondary)
+                            .child(tr(
+                                lang,
+                                "Stores only images you explicitly loaded in an isolated SQLCipher bucket (`remote_image_cache/`), excluded from backups. Re-opening reads offline with zero egress; deleting a message or account removes its cached images immediately.",
+                                "仅将您主动加载的远图写入独立 SQLCipher 加密桶（`remote_image_cache/`，不进入备份）。再次阅读离线直显、零外联；永久删除邮件/清空废纸篓/删除账户时同步删除绑定图片。",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.sp(11.0))
+                            .text_color(p.text_tertiary)
+                            .child(if lang.is_zh() {
+                                format!(
+                                    "当前占用：{} 张图片（绑定 {} 封邮件）· {} / {} MiB",
+                                    ov.remote_image_cache_count,
+                                    ov.remote_image_cache_messages,
+                                    fmt_size(ov.remote_image_cache_bytes),
+                                    self.settings.remote_image_cache_max_mib
+                                )
+                            } else {
+                                format!(
+                                    "Usage: {} image(s) ({} message(s)) · {} / {} MiB",
+                                    ov.remote_image_cache_count,
+                                    ov.remote_image_cache_messages,
+                                    fmt_size(ov.remote_image_cache_bytes),
+                                    self.settings.remote_image_cache_max_mib
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(p.sp(6.0))
+                            .child(
+                                chip(
+                                    SharedString::from("rimg-cache-toggle").into(),
+                                    if self.settings.cache_loaded_remote_images {
+                                        tr(lang, "Cache Loaded Images: ON", "远图加密缓存: 开").to_owned()
+                                    } else {
+                                        tr(lang, "Cache Loaded Images: OFF", "远图加密缓存: 关").to_owned()
+                                    },
+                                    self.settings.cache_loaded_remote_images,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.cache_loaded_remote_images =
+                                        !this.settings.cache_loaded_remote_images;
+                                    let _ = this.vault.save_settings(&this.settings);
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .w(p.sp(84.0))
+                                    .child(Input::new(&self.v29.rimg_cache_max_mib_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(p.sp(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child("MiB"),
+                            )
+                            .child(
+                                chip(
+                                    SharedString::from("rimg-cache-apply").into(),
+                                    tr(lang, "Apply Quota", "应用容量").to_owned(),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_remote_image_cache_quota(None, window, cx);
+                                })),
+                            )
+                            .child(
+                                chip(
+                                    SharedString::from("rimg-cache-clear").into(),
+                                    tr(lang, "Clear Bucket", "清空远图缓存桶").to_owned(),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_remote_image_bucket_async(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(p.sp(6.0))
+                            .children([64u32, 128, 256, 512, 1024].into_iter().map(|mib| {
+                                let active = self.settings.remote_image_cache_max_mib == mib;
+                                chip(
+                                    SharedString::from(format!("rimg-preset-{mib}")).into(),
+                                    format!("{mib} MiB"),
+                                    active,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_remote_image_cache_quota(Some(mib), window, cx);
+                                }))
+                            })),
+                    ),
             )
             // Clear Cache
             .child(

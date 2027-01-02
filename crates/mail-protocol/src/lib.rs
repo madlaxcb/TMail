@@ -4,6 +4,7 @@
 
 pub mod auth_results;
 pub mod backup_backends;
+pub mod bulk_sync;
 pub mod clamav_installer;
 pub mod composer;
 pub mod dkim;

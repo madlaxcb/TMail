@@ -18,8 +18,8 @@ use std::time::Duration;
 use url::Url;
 
 /// Current client release version & strictly monotonic anti-downgrade sequence.
-pub const CURRENT_APP_VERSION: &str = "2.9.2";
-pub const CURRENT_RELEASE_SEQ: u64 = 51;
+pub const CURRENT_APP_VERSION: &str = "3.0.5";
+pub const CURRENT_RELEASE_SEQ: u64 = 59;
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_SIG_BYTES: usize = 16 * 1024;
@@ -173,11 +173,37 @@ pub fn check_for_updates_https(
     let sig_url = format!("{trimmed}.minisig");
 
     let (host, manifest_bytes, sent1) =
-        fetch_https_bytes(connector, trimmed, MAX_MANIFEST_BYTES, timeout)?;
-    let (_, sig_bytes, sent2) = fetch_https_bytes(connector, &sig_url, MAX_SIG_BYTES, timeout)?;
-    let sig_text = String::from_utf8(sig_bytes)
-        .map_err(|_| "update manifest signature is not valid UTF-8".to_owned())?;
-
+        match fetch_https_bytes(connector, trimmed, MAX_MANIFEST_BYTES, timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_ms,
+                    category: EgressCategory::ManualUpdateCheck,
+                    target_host: e.host,
+                    reason: format!("Update manifest check failed: {}", e.message),
+                    bytes_sent: e.bytes_sent,
+                    allowed: false,
+                });
+                return Err(e.message);
+            }
+        };
+    let (_, sig_bytes, sent2) =
+        match fetch_https_bytes(connector, &sig_url, MAX_SIG_BYTES, timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_ms,
+                    category: EgressCategory::ManualUpdateCheck,
+                    target_host: host,
+                    reason: format!("Update manifest signature fetch failed: {}", e.message),
+                    bytes_sent: sent1 + e.bytes_sent,
+                    allowed: false,
+                });
+                return Err(e.message);
+            }
+        };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,
@@ -187,6 +213,8 @@ pub fn check_for_updates_https(
         bytes_sent: sent1 + sent2,
         allowed: true,
     });
+    let sig_text = String::from_utf8(sig_bytes)
+        .map_err(|_| "update manifest signature is not valid UTF-8".to_owned())?;
 
     parse_and_verify_manifest(
         pub_key_text,
@@ -229,21 +257,46 @@ pub fn download_and_verify_artifact_https(
     now_ms: i64,
 ) -> Result<PathBuf, String> {
     let safe_name = mail_core::presentation::sanitize_suggested_filename(&artifact.filename);
-    let (host, payload_bytes, sent1) = fetch_https_bytes(
+    let (host, payload_bytes, sent1) = match fetch_https_bytes(
         connector,
         artifact.download_url.trim(),
         MAX_ARTIFACT_BYTES,
         timeout,
-    )?;
-    let (_, sig_bytes, sent2) = fetch_https_bytes(
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::ManualUpdateCheck,
+                target_host: e.host,
+                reason: format!("Update artifact download failed ({safe_name}): {}", e.message),
+                bytes_sent: e.bytes_sent,
+                allowed: false,
+            });
+            return Err(e.message);
+        }
+    };
+    let (_, sig_bytes, sent2) = match fetch_https_bytes(
         connector,
         artifact.signature_url.trim(),
         MAX_SIG_BYTES,
         timeout,
-    )?;
-    let sig_text = String::from_utf8(sig_bytes)
-        .map_err(|_| "update artifact signature is not valid UTF-8".to_owned())?;
-
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                id: 0,
+                timestamp_ms: now_ms,
+                category: EgressCategory::ManualUpdateCheck,
+                target_host: host,
+                reason: format!("Update artifact signature fetch failed ({safe_name}): {}", e.message),
+                bytes_sent: sent1 + e.bytes_sent,
+                allowed: false,
+            });
+            return Err(e.message);
+        }
+    };
     let _ = db.record_ledger_entry(&OutboundLedgerEntry {
         id: 0,
         timestamp_ms: now_ms,
@@ -253,6 +306,8 @@ pub fn download_and_verify_artifact_https(
         bytes_sent: sent1 + sent2,
         allowed: true,
     });
+    let sig_text = String::from_utf8(sig_bytes)
+        .map_err(|_| "update artifact signature is not valid UTF-8".to_owned())?;
 
     verify_downloaded_artifact(pub_key_text, &artifact.sha256_hex, &payload_bytes, &sig_text)?;
 
@@ -348,20 +403,38 @@ fn install_staged_binary(staged: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct UpdateHttpErr {
+    host: String,
+    bytes_sent: u64,
+    message: String,
+}
+
 fn fetch_https_bytes(
     connector: &StrictTlsConnector,
     raw_url: &str,
     max_bytes: usize,
     timeout: Duration,
-) -> Result<(String, Vec<u8>, u64), String> {
-    let url = Url::parse(raw_url).map_err(|e| format!("invalid update URL `{raw_url}`: {e}"))?;
-    if url.scheme() != "https" {
-        return Err("update URLs must strictly use https://".to_owned());
-    }
+) -> Result<(String, Vec<u8>, u64), UpdateHttpErr> {
+    let url = Url::parse(raw_url).map_err(|e| UpdateHttpErr {
+        host: "invalid-update-url".to_owned(),
+        bytes_sent: 0,
+        message: format!("invalid update URL `{raw_url}`: {e}"),
+    })?;
     let host = url
         .host_str()
-        .ok_or_else(|| "update URL missing host".to_owned())?
+        .ok_or_else(|| UpdateHttpErr {
+            host: "invalid-update-url".to_owned(),
+            bytes_sent: 0,
+            message: "update URL missing host".to_owned(),
+        })?
         .to_owned();
+    if url.scheme() != "https" {
+        return Err(UpdateHttpErr {
+            host,
+            bytes_sent: 0,
+            message: "update URLs must strictly use https://".to_owned(),
+        });
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let mut path = if url.path().is_empty() {
         "/".to_owned()
@@ -373,7 +446,13 @@ fn fetch_https_bytes(
         path.push_str(q);
     }
 
-    let mut tls = connector.connect_implicit_tls(&host, port, timeout)?;
+    let mut tls = connector
+        .connect_implicit_tls(&host, port, timeout)
+        .map_err(|message| UpdateHttpErr {
+            host: host.clone(),
+            bytes_sent: 0,
+            message,
+        })?;
     let host_hdr = if port == 443 {
         host.clone()
     } else {
@@ -382,18 +461,33 @@ fn fetch_https_bytes(
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n"
     );
-    tls.write_all(req.as_bytes())
-        .and_then(|_| tls.flush())
-        .map_err(|e| format!("write HTTPS update request failed: {e}"))?;
+    if let Err(e) = tls.write_all(req.as_bytes()).and_then(|_| tls.flush()) {
+        return Err(UpdateHttpErr {
+            host,
+            bytes_sent: 0,
+            message: format!("write HTTPS update request failed: {e}"),
+        });
+    }
     let bytes_sent = req.len() as u64;
     let limits = HttpReadLimits::new(max_bytes, timeout);
-    let resp = read_http_response(&mut tls, &limits)
-        .map_err(|e| format!("read HTTPS update response failed: {e}"))?;
+    let resp = read_http_response(&mut tls, &limits).map_err(|e| UpdateHttpErr {
+        host: host.clone(),
+        bytes_sent,
+        message: format!("read HTTPS update response failed: {e}"),
+    })?;
     if resp.status != 200 {
-        return Err(format!("HTTPS update endpoint returned HTTP {}", resp.status));
+        return Err(UpdateHttpErr {
+            host,
+            bytes_sent,
+            message: format!("HTTPS update endpoint returned HTTP {}", resp.status),
+        });
     }
     if resp.body.len() > max_bytes {
-        return Err("update payload exceeded maximum allowed byte limit".to_owned());
+        return Err(UpdateHttpErr {
+            host,
+            bytes_sent,
+            message: "update payload exceeded maximum allowed byte limit".to_owned(),
+        });
     }
     Ok((host, resp.body, bytes_sent))
 }

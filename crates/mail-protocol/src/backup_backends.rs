@@ -476,12 +476,21 @@ impl S3BackupBackend {
             .collect::<Vec<_>>()
             .join("&");
 
-        let (mut stream, host_hdr, _port) = open_stream(
+        let ledger_host = self.base_url.host_str().unwrap_or("s3").to_owned();
+        let (mut stream, host_hdr, _port) = match open_stream(
             &self.connector,
             &self.base_url,
             self.cfg.allow_lan_http,
             BACKUP_IO_TIMEOUT,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(cb) = &self.ledger {
+                    cb(&ledger_host, &format!("S3 {op_label} connect failed: {e}"), 0, false);
+                }
+                return Err(e);
+            }
+        };
         let region = if self.cfg.region.trim().is_empty() {
             "auto"
         } else {
@@ -515,7 +524,6 @@ Connection: close\r\n\r\n",
             body.len()
         );
         let sent_bytes = (req_head.len() + body.len()) as u64;
-        let ledger_host = self.base_url.host_str().unwrap_or("s3").to_owned();
 
         let write_res = stream
             .write_all(req_head.as_bytes())
@@ -825,12 +833,21 @@ impl WebDavBackupBackend {
         max_resp_bytes: usize,
         op_label: &str,
     ) -> Result<ParsedHttpResponse, String> {
-        let (mut stream, host_hdr, _port) = open_stream(
+        let ledger_host = self.base_url.host_str().unwrap_or("webdav").to_owned();
+        let (mut stream, host_hdr, _port) = match open_stream(
             &self.connector,
             &self.base_url,
             self.cfg.allow_lan_http,
             BACKUP_IO_TIMEOUT,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(cb) = &self.ledger {
+                    cb(&ledger_host, &format!("WebDAV {op_label} connect failed: {e}"), 0, false);
+                }
+                return Err(e);
+            }
+        };
         let auth = self.auth_header();
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\n\
@@ -847,7 +864,6 @@ Connection: close\r\n",
         head.push_str("\r\n");
 
         let sent_bytes = (head.len() + body.len()) as u64;
-        let ledger_host = self.base_url.host_str().unwrap_or("webdav").to_owned();
 
         let write_res = stream
             .write_all(head.as_bytes())

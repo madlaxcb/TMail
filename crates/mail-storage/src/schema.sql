@@ -62,10 +62,45 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_account_folder_date
     ON messages(account_id, folder_id, date_epoch_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_uid
+    ON messages(folder_id, uid);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_date
+    ON messages(folder_id, date_epoch_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_date_global
+    ON messages(date_epoch_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_unread
+    ON messages(folder_id, unread);
+CREATE INDEX IF NOT EXISTS idx_messages_acct_gm_msgid
+    ON messages(account_id, gm_msgid) WHERE gm_msgid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_acct_gm_thrid
+    ON messages(account_id, gm_thrid) WHERE gm_thrid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_acct_msgid
+    ON messages(account_id, message_id) WHERE message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_acct_inreplyto
+    ON messages(account_id, in_reply_to) WHERE in_reply_to IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_thread
     ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS idx_messages_reparse
     ON messages(reparse_version, date_epoch_ms DESC);
+
+CREATE TABLE IF NOT EXISTS folder_sync_state (
+    folder_id TEXT PRIMARY KEY NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    uid_validity INTEGER NOT NULL DEFAULT 0,
+    remote_exists INTEGER NOT NULL DEFAULT 0,
+    synced_headers INTEGER NOT NULL DEFAULT 0,
+    synced_bodies INTEGER NOT NULL DEFAULT 0,
+    lowest_synced_uid INTEGER,
+    last_seq_hint INTEGER,
+    headers_complete INTEGER NOT NULL DEFAULT 0,
+    bodies_complete INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'Idle',
+    last_error TEXT,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_folder_sync_state_account
+    ON folder_sync_state(account_id, status);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     subject_tokens,
@@ -390,3 +425,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status_due ON tasks(status, due_epoch_ms);
+
+-- V3.0.3 Lightweight WITHOUT ROWID cache of distinct sender domains per account.
+CREATE TABLE IF NOT EXISTS account_sender_domains (
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    domain     TEXT NOT NULL,
+    PRIMARY KEY (account_id, domain)
+) WITHOUT ROWID;

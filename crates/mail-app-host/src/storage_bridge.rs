@@ -4,9 +4,11 @@
 use crate::fixtures::{SeedMessage, seed_accounts, seed_folders, seed_messages};
 use mail_core::domain::{
     AccountEndpointRecord, AccountIdentityRecord, AccountRecord, AppSettingsRecord,
-    AttachmentRecord, AuthMode, CalendarEventRecord, ComposeBodyMode, ContactRecord,
-    DraftAttachmentEntry, DraftRecord, FolderRecord, JmapEndpointRecord, MailFilterActionKind,
-    MailFilterRuleRecord, MessageRecord, MimePartSummary, MimePlanV1, OutboundQueueRecord,
+    AttachmentRecord, AuthMode, BulkSyncRunStatus, CalendarEventRecord, ComposeBodyMode,
+    ContactRecord, DraftAttachmentEntry, DraftRecord, FolderRecord, FolderSyncStateRecord,
+    FullSyncBodyPolicy, JmapEndpointRecord, MailFilterActionKind, MailFilterRuleRecord,
+    MessageListItem, MessageListQuerySpec, MessageRecord, MimePartSummary, MimePlanV1,
+    OutboundQueueRecord,
     PendingAction, PendingActionKind, PgpKeyRecord, QuarantineEntry, RecurrenceKind,
     RemoteWhitelistRule, SmimeCertRecord, SpamModelStats, SpamRuleKind, SpamRuleRecord,
     SyncCursorRecord, SyncFailureRecord, TaskFilter, TaskPriority, TaskRecord, TaskStatus, TlsMode,
@@ -23,6 +25,7 @@ use mail_platform::{
     probe_sandbox_audit, reclaim_idle_heap,
 };
 use mail_protocol::AnonymousOutboundPolicy;
+use mail_protocol::bulk_sync::{BulkSyncControl, run_account_bulk_sync};
 use mail_protocol::clamav_installer::{
     CLAMAV_DOWNLOAD_TIMEOUT, ClamAvInstallStageReceipt, FRESHCLAM_TIMEOUT,
     default_clamav_install_dir, detect_system_clamscan, install_portable_clamav_stage1,
@@ -81,11 +84,15 @@ use mail_security::scanner::{
 pub use mail_storage::blob_store::{
     BlobGcStats, BlobKind, BlobStorageStats, EncryptedBlobStore, LegacyMigrationBatchReport,
 };
+pub use mail_storage::remote_image_cache::{
+    DEFAULT_REMOTE_IMAGE_CACHE_MIB, MAX_REMOTE_IMAGE_CACHE_MIB, MIN_REMOTE_IMAGE_CACHE_MIB,
+    RemoteImageCacheInput, RemoteImageCacheStats, RemoteImageCacheStore,
+};
 use mail_storage::credentials::StoredAccountSecret;
 use mail_storage::crypto::{Argon2Params, DerivedKeyBundle, KeyVault, SecretKey, VaultMetaStatus};
 use mail_storage::db::MailDatabase;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -149,7 +156,14 @@ pub enum VaultStartupState {
 #[derive(Clone)]
 pub struct LocalMailVault {
     inner: Arc<Mutex<VaultInner>>,
+    read_pool: Arc<Mutex<Vec<MailDatabase>>>,
     in_flight_sync_accounts: Arc<Mutex<std::collections::HashSet<String>>>,
+    bulk_sync_cancel: Arc<AtomicBool>,
+    bulk_sync_pause: Arc<AtomicBool>,
+    foreground_yield: Arc<AtomicBool>,
+    bulk_sync_active_count: Arc<AtomicUsize>,
+    bulk_sync_rev: Arc<AtomicU64>,
+    bulk_sync_snapshot: Arc<Mutex<BulkSyncLiveSnapshot>>,
     data_dir: PathBuf,
     db_path: PathBuf,
     blobs_dir: PathBuf,
@@ -161,6 +175,57 @@ pub struct LocalMailVault {
     decode_sem: Arc<DecodeByteSemaphore>,
     policy: EnterprisePolicy,
     pub posture: VaultPosture,
+}
+
+/// Per-account live progress entry for multi-account background bulk sync.
+#[derive(Debug, Clone, Default)]
+pub struct AccountBulkSyncProgress {
+    pub account_id: String,
+    pub status: BulkSyncRunStatus,
+    pub active_folder_id: String,
+    pub active_folder_label: String,
+    pub remote_exists: u32,
+    pub synced_headers: u32,
+    pub synced_bodies: u32,
+    pub headers_complete: bool,
+    pub rate_msgs_per_sec: u32,
+    pub message: Option<String>,
+}
+
+/// Lock-free progress snapshot surfaced to the desktop virtual-list progress bar.
+#[derive(Debug, Clone, Default)]
+pub struct BulkSyncLiveSnapshot {
+    pub active_accounts: usize,
+    pub status: BulkSyncRunStatus,
+    pub active_folder_id: String,
+    pub active_folder_label: String,
+    pub remote_exists: u32,
+    pub synced_headers: u32,
+    pub synced_bodies: u32,
+    pub headers_complete: bool,
+    pub rate_msgs_per_sec: u32,
+    pub message: Option<String>,
+    pub progress_rev: u64,
+    pub per_account: std::collections::HashMap<String, AccountBulkSyncProgress>,
+}
+
+struct ForegroundYieldGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl ForegroundYieldGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        Self {
+            flag: Arc::clone(flag),
+        }
+    }
+}
+
+impl Drop for ForegroundYieldGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Relaxed);
+    }
 }
 
 struct SyncAccountGuard {
@@ -195,6 +260,7 @@ impl Drop for SyncAccountGuard {
 struct VaultInner {
     db: MailDatabase,
     blobs: EncryptedBlobStore,
+    remote_cache: RemoteImageCacheStore,
 }
 
 impl LocalMailVault {
@@ -298,6 +364,10 @@ impl LocalMailVault {
             SecretKey::from_bytes(*keys.blob_key.as_bytes()),
             SecretKey::from_bytes(*keys.blob_db_key.as_bytes()),
         )?;
+        let remote_cache = RemoteImageCacheStore::open(
+            &data_dir.join("remote_image_cache"),
+            &keys.master_key,
+        )?;
         let master_key = Arc::new(SecretKey::from_bytes(*keys.master_key.as_bytes()));
         let db_key = Arc::new(SecretKey::from_bytes(*keys.db_key.as_bytes()));
         let blob_key = Arc::new(SecretKey::from_bytes(*keys.blob_key.as_bytes()));
@@ -317,9 +387,24 @@ impl LocalMailVault {
         }
         let policy = EnterprisePolicy::load_for_data_dir(&data_dir);
 
+        // Lazy-initialize WAL read-only SQLCipher connections on first concurrent background read
+        // so opening the vault adds zero startup latency and zero idle file handles.
+        let read_pool = Arc::new(Mutex::new(Vec::with_capacity(3)));
+
         let self_val = Self {
-            inner: Arc::new(Mutex::new(VaultInner { db, blobs })),
+            inner: Arc::new(Mutex::new(VaultInner {
+                db,
+                blobs,
+                remote_cache,
+            })),
+            read_pool,
             in_flight_sync_accounts: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            bulk_sync_cancel: Arc::new(AtomicBool::new(false)),
+            bulk_sync_pause: Arc::new(AtomicBool::new(false)),
+            foreground_yield: Arc::new(AtomicBool::new(false)),
+            bulk_sync_active_count: Arc::new(AtomicUsize::new(0)),
+            bulk_sync_rev: Arc::new(AtomicU64::new(0)),
+            bulk_sync_snapshot: Arc::new(Mutex::new(BulkSyncLiveSnapshot::default())),
             data_dir,
             db_path,
             blobs_dir,
@@ -435,15 +520,278 @@ impl LocalMailVault {
     }
 
     pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).db.list_accounts()
+        self.with_readonly_db(|db| db.list_accounts())
     }
 
     pub fn list_folders(&self, account_id: Option<&str>) -> Result<Vec<FolderRecord>, String> {
-        self.inner
+        self.with_readonly_db(|db| db.list_folders(account_id))
+    }
+
+    fn with_readonly_db<R, F>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&MailDatabase) -> Result<R, String>,
+    {
+        let pooled = self
+            .read_pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_folders(account_id)
+            .pop();
+        let conn = match pooled {
+            Some(c) => c,
+            None => MailDatabase::open_encrypted_readonly(&self.db_path, &self.db_key)?,
+        };
+        let res = f(&conn);
+        let mut pool = self.read_pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 3 {
+            pool.push(conn);
+        }
+        res
+    }
+
+    pub fn count_messages_filtered(&self, spec: &MessageListQuerySpec) -> Result<usize, String> {
+        self.with_readonly_db(|db| db.count_messages_filtered(spec))
+    }
+
+    pub fn fetch_message_page(
+        &self,
+        spec: &MessageListQuerySpec,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageListItem>, String> {
+        self.with_readonly_db(|db| db.fetch_message_page(spec, offset, limit))
+    }
+
+    pub fn list_message_ids_in_range(
+        &self,
+        spec: &MessageListQuerySpec,
+        start: usize,
+        end_inclusive: usize,
+    ) -> Result<Vec<String>, String> {
+        self.with_readonly_db(|db| db.list_message_ids_in_range(spec, start, end_inclusive))
+    }
+
+    pub fn get_message_by_id(&self, message_id: &str) -> Result<Option<MessageRecord>, String> {
+        self.with_readonly_db(|db| db.get_message_by_id(message_id))
+    }
+
+    pub fn list_folder_sync_states(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<FolderSyncStateRecord>, String> {
+        self.with_readonly_db(|db| db.list_folder_sync_states(account_id))
+    }
+
+    pub fn bulk_sync_live_snapshot(&self) -> BulkSyncLiveSnapshot {
+        let mut snap = self
+            .bulk_sync_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        snap.active_accounts = self.bulk_sync_active_count.load(Ordering::Relaxed);
+        snap.progress_rev = self.bulk_sync_rev.load(Ordering::Relaxed);
+        snap
+    }
+
+    pub fn pause_bulk_sync(&self) {
+        self.bulk_sync_pause.store(true, Ordering::Relaxed);
+        let mut snap = self
+            .bulk_sync_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if snap.status == BulkSyncRunStatus::Running
+            || snap.status == BulkSyncRunStatus::ThrottledBackoff
+        {
+            snap.status = BulkSyncRunStatus::Paused;
+        }
+        for entry in snap.per_account.values_mut() {
+            if entry.status == BulkSyncRunStatus::Running
+                || entry.status == BulkSyncRunStatus::ThrottledBackoff
+            {
+                entry.status = BulkSyncRunStatus::Paused;
+            }
+        }
+        self.bulk_sync_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Launches resumable full-mailbox background sync on dedicated OS threads (`tmail-bulk-*`,
+    /// capped at 2 concurrent accounts) so GPUI's `background_executor` and UI never starve.
+    pub fn start_or_resume_bulk_sync(
+        &self,
+        account_id: Option<&str>,
+        target_folder_id: Option<String>,
+        body_policy: FullSyncBodyPolicy,
+        include_spam_trash: bool,
+        throttle_ms: u16,
+    ) -> Result<usize, String> {
+        let configured = self.list_configured_endpoint_account_ids();
+        let targets: Vec<String> = match account_id {
+            Some(aid) if configured.iter().any(|c| c == aid) => vec![aid.to_owned()],
+            Some(_) => return Err("Selected account has no configured IMAP endpoint.".to_owned()),
+            None => configured,
+        };
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        if self.bulk_sync_active_count.load(Ordering::Relaxed) > 0 {
+            return Ok(0);
+        }
+        self.bulk_sync_cancel.store(false, Ordering::Relaxed);
+        self.bulk_sync_pause.store(false, Ordering::Relaxed);
+        {
+            let mut snap = self
+                .bulk_sync_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            snap.status = BulkSyncRunStatus::Running;
+            snap.message = None;
+        }
+        self.bulk_sync_rev.fetch_add(1, Ordering::Relaxed);
+
+        let spawned = targets.len();
+        let vault_bg = self.clone();
+        let semaphore = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        std::thread::Builder::new()
+            .name("tmail-bulk-coord".to_owned())
+            .spawn(move || {
+                let mut handles = Vec::with_capacity(targets.len());
+                for acct_id in targets {
+                    let (lock, cvar) = &*semaphore;
+                    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while *active >= 2 {
+                        active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if vault_bg.bulk_sync_cancel.load(Ordering::Relaxed)
+                        || vault_bg.bulk_sync_pause.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    *active += 1;
+                    drop(active);
+
+                    let sem_t = Arc::clone(&semaphore);
+                    let v_t = vault_bg.clone();
+                    let tf = target_folder_id.clone();
+                    let t_name = format!("tmail-bulk-{}", &acct_id[..acct_id.len().min(10)]);
+                    let h = std::thread::Builder::new().name(t_name).spawn(move || {
+                        v_t.bulk_sync_active_count.fetch_add(1, Ordering::Relaxed);
+                        if let Ok((db, blobs)) = v_t.open_bg_vault() {
+                            if let Ok(connector) = StrictTlsConnector::new() {
+                                let ctrl = BulkSyncControl {
+                                    cancel: Arc::clone(&v_t.bulk_sync_cancel),
+                                    pause: Arc::clone(&v_t.bulk_sync_pause),
+                                    foreground_yield: Arc::clone(&v_t.foreground_yield),
+                                    throttle_ms: Arc::new(AtomicU64::new(u64::from(
+                                        throttle_ms.clamp(20, 2000),
+                                    ))),
+                                    body_policy,
+                                    include_spam_trash,
+                                    target_folder_id: tf,
+                                };
+                                let rep = run_account_bulk_sync(
+                                    &db,
+                                    &blobs,
+                                    &connector,
+                                    &v_t.oauth_key,
+                                    &acct_id,
+                                    &ctrl,
+                                    Duration::from_secs(25),
+                                    now_epoch_ms(),
+                                    |ev| {
+                                        let mut snap = v_t
+                                            .bulk_sync_snapshot
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        snap.per_account.insert(
+                                            ev.account_id.clone(),
+                                            AccountBulkSyncProgress {
+                                                account_id: ev.account_id,
+                                                status: ev.status,
+                                                active_folder_id: ev.folder_id.clone(),
+                                                active_folder_label: ev.folder_label.clone(),
+                                                remote_exists: ev.remote_exists,
+                                                synced_headers: ev.synced_headers,
+                                                synced_bodies: ev.synced_bodies,
+                                                headers_complete: ev.headers_complete,
+                                                rate_msgs_per_sec: ev.rate_msgs_per_sec,
+                                                message: ev.message.clone(),
+                                            },
+                                        );
+                                        snap.status = ev.status;
+                                        snap.active_folder_id = ev.folder_id;
+                                        snap.active_folder_label = ev.folder_label;
+                                        snap.remote_exists = ev.remote_exists;
+                                        snap.synced_headers = ev.synced_headers;
+                                        snap.synced_bodies = ev.synced_bodies;
+                                        snap.headers_complete = ev.headers_complete;
+                                        snap.rate_msgs_per_sec = ev.rate_msgs_per_sec;
+                                        snap.message = ev.message;
+                                        v_t.bulk_sync_rev.fetch_add(1, Ordering::Relaxed);
+                                    },
+                                );
+                                let mut snap = v_t
+                                    .bulk_sync_snapshot
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let entry = snap
+                                    .per_account
+                                    .entry(acct_id.clone())
+                                    .or_insert_with(|| AccountBulkSyncProgress {
+                                        account_id: acct_id.clone(),
+                                        ..Default::default()
+                                    });
+                                entry.status = rep.status;
+                                entry.rate_msgs_per_sec = 0;
+                                if rep.last_error.is_some() {
+                                    entry.message = rep.last_error.clone();
+                                }
+                                // Keep top-level snapshot reflecting any other account still running
+                                // so finishing one small account never masks a large account in progress.
+                                if let Some(other) = snap
+                                    .per_account
+                                    .values()
+                                    .find(|p| {
+                                        matches!(
+                                            p.status,
+                                            BulkSyncRunStatus::Running
+                                                | BulkSyncRunStatus::ThrottledBackoff
+                                        )
+                                    })
+                                    .cloned()
+                                {
+                                    snap.status = other.status;
+                                    snap.active_folder_id = other.active_folder_id;
+                                    snap.active_folder_label = other.active_folder_label;
+                                    snap.remote_exists = other.remote_exists;
+                                    snap.synced_headers = other.synced_headers;
+                                    snap.synced_bodies = other.synced_bodies;
+                                    snap.headers_complete = other.headers_complete;
+                                    snap.rate_msgs_per_sec = other.rate_msgs_per_sec;
+                                    snap.message = other.message;
+                                } else {
+                                    snap.status = rep.status;
+                                    if rep.last_error.is_some() {
+                                        snap.message = rep.last_error;
+                                    }
+                                }
+                                v_t.bulk_sync_rev.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        v_t.bulk_sync_active_count.fetch_sub(1, Ordering::Relaxed);
+                        let (lock, cvar) = &*sem_t;
+                        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *active = active.saturating_sub(1);
+                        cvar.notify_one();
+                    });
+                    if let Ok(handle) = h {
+                        handles.push(handle);
+                    }
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+            })
+            .map_err(|e| format!("spawn bulk sync thread failed: {e}"))?;
+        Ok(spawned)
     }
 
     pub fn search_messages(
@@ -453,19 +801,11 @@ impl LocalMailVault {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MessageRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .search_messages(account_id, folder_id, query, limit)
+        self.with_readonly_db(|db| db.search_messages(account_id, folder_id, query, limit))
     }
 
     pub fn list_attachments(&self, message_id: &str) -> Result<Vec<AttachmentRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_attachments(message_id)
+        self.with_readonly_db(|db| db.list_attachments(message_id))
     }
 
     pub fn load_raw_eml(
@@ -484,11 +824,11 @@ impl LocalMailVault {
     }
 
     pub fn recent_ledger_entries(&self, limit: usize) -> Result<Vec<OutboundLedgerEntry>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .recent_ledger_entries(limit)
+        self.with_readonly_db(|db| db.recent_ledger_entries(limit))
+    }
+
+    pub fn count_ledger_entries(&self) -> Result<u64, String> {
+        self.with_readonly_db(|db| db.count_ledger_entries())
     }
 
     /// Runs one bounded idle-time reparse check (`<= 16` items) without blocking startup.
@@ -953,19 +1293,20 @@ impl LocalMailVault {
     }
 
     pub fn list_configured_endpoint_account_ids(&self) -> Vec<String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ids = guard
-            .db
-            .list_configured_endpoint_account_ids()
-            .unwrap_or_default();
-        if let Ok(jmap_eps) = guard.db.list_jmap_endpoints() {
-            for ep in jmap_eps {
-                if !ids.contains(&ep.account_id) {
-                    ids.push(ep.account_id);
+        self.with_readonly_db(|db| {
+            let mut ids = db
+                .list_configured_endpoint_account_ids()
+                .unwrap_or_default();
+            if let Ok(jmap_eps) = db.list_jmap_endpoints() {
+                for ep in jmap_eps {
+                    if !ids.contains(&ep.account_id) {
+                        ids.push(ep.account_id);
+                    }
                 }
             }
-        }
-        ids
+            Ok(ids)
+        })
+        .unwrap_or_default()
     }
 
     pub fn start_oauth2_pkce_session(
@@ -992,9 +1333,30 @@ impl LocalMailVault {
     ) -> Result<String, String> {
         let code = session.wait_for_code_cancellable(timeout, cancel)?;
         let connector = StrictTlsConnector::new()?;
-        let receipt = session.exchange_code(&connector, code.as_str(), Duration::from_secs(15))?;
         let now_ms = now_epoch_ms();
         let (db, _) = self.open_bg_vault()?;
+        let receipt = match session.exchange_code_detailed(
+            &connector,
+            code.as_str(),
+            Duration::from_secs(15),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_ms,
+                    category: EgressCategory::OAuth2,
+                    target_host: err.target_host,
+                    reason: format!(
+                        "OAuth2 PKCE authorization code exchange failed for {account_id}: {}",
+                        err.message
+                    ),
+                    bytes_sent: err.bytes_sent,
+                    allowed: false,
+                });
+                return Err(err.message);
+            }
+        };
 
         let _ = db.record_ledger_entry(&OutboundLedgerEntry {
             id: 0,
@@ -1183,7 +1545,7 @@ impl LocalMailVault {
     }
 
     pub fn list_sync_cursors(&self) -> Result<Vec<SyncCursorRecord>, String> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).db.list_sync_cursors()
+        self.with_readonly_db(|db| db.list_sync_cursors())
     }
 
     pub fn list_sync_failures(
@@ -1191,11 +1553,7 @@ impl LocalMailVault {
         account_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SyncFailureRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_sync_failures(account_id, limit)
+        self.with_readonly_db(|db| db.list_sync_failures(account_id, limit))
     }
 
     pub fn update_account_profile(
@@ -1217,6 +1575,7 @@ impl LocalMailVault {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let purged = guard.db.delete_account_cascade(account_id)?;
         let _ = guard.blobs.delete_account_store(account_id);
+        let _ = guard.remote_cache.delete_for_account(account_id);
         for uuid in &purged.raw_mail_uuids {
             let _ = guard.blobs.delete_blob(None, BlobKind::RawMessage, uuid);
         }
@@ -1236,6 +1595,9 @@ impl LocalMailVault {
     ) -> Result<(usize, usize), String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let purged = guard.db.purge_messages_permanently(message_ids)?;
+        let _ = guard
+            .remote_cache
+            .delete_for_messages(&purged.purged_message_ids);
         let mut blobs_removed = 0usize;
         for (acct_id, uuid) in &purged.raw_mail_uuids {
             if guard
@@ -1269,6 +1631,9 @@ impl LocalMailVault {
     ) -> Result<(usize, usize), String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let purged = guard.db.purge_folder_messages(account_id, folder_id)?;
+        let _ = guard
+            .remote_cache
+            .delete_for_messages(&purged.purged_message_ids);
         let mut blobs_removed = 0usize;
         for (acct_id, uuid) in &purged.raw_mail_uuids {
             if guard
@@ -1878,6 +2243,7 @@ impl LocalMailVault {
             let bytes = self.load_raw_eml(account_id, Some(uuid))?;
             return Ok((bytes, None));
         }
+        let _fg_yield = ForegroundYieldGuard::acquire(&self.foreground_yield);
         let (db, blobs) = self.open_bg_vault()?;
         if let Some(jmap_ep) = db.get_jmap_endpoint(account_id)? {
             let blob_id = db
@@ -2006,11 +2372,7 @@ impl LocalMailVault {
     }
 
     pub fn list_remote_whitelist(&self) -> Result<Vec<RemoteWhitelistRule>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_remote_whitelist_rules()
+        self.with_readonly_db(|db| db.list_remote_whitelist_rules())
     }
 
     pub fn remove_remote_whitelist(&self, id: &str) -> Result<(), String> {
@@ -2073,8 +2435,7 @@ impl LocalMailVault {
     }
 
     pub fn list_quarantined_attachments(&self) -> Result<Vec<QuarantineEntry>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.db.list_quarantined_attachments()
+        self.with_readonly_db(|db| db.list_quarantined_attachments())
     }
 
     pub fn delete_quarantined_item(&self, attachment_id: &str) -> Result<bool, String> {
@@ -2223,23 +2584,28 @@ impl LocalMailVault {
             .ok_or_else(|| "Portable ClamAV (freshclam) is not installed yet.".to_owned())?;
         let transport = self.load_network_transport_config();
         let proxy_pw = transport.proxy_password.as_ref().map(|s| s.as_str());
-        let summary = run_freshclam_update(
+        let summary_res = run_freshclam_update(
             &clamav_dir,
             &transport.proxy,
             proxy_pw,
             FRESHCLAM_TIMEOUT,
-        )?;
+        );
         if let Ok((db, _)) = self.open_bg_vault() {
+            let (reason, allowed) = match &summary_res {
+                Ok(_) => ("ClamAV freshclam signature update".to_owned(), true),
+                Err(e) => (format!("ClamAV freshclam signature update failed: {e}"), false),
+            };
             let _ = db.record_ledger_entry(&OutboundLedgerEntry {
                 id: 0,
                 timestamp_ms: now_epoch_ms(),
                 category: EgressCategory::ManualUpdateCheck,
                 target_host: "database.clamav.net".to_owned(),
-                reason: "ClamAV freshclam signature update".to_owned(),
+                reason,
                 bytes_sent: 0,
-                allowed: true,
+                allowed,
             });
         }
+        let summary = summary_res?;
         // Ensure custom_av_cli_path points at portable clamscan if not yet set.
         let cs = portable_clamscan_binary(&clamav_dir);
         if cs.exists() {
@@ -2438,7 +2804,7 @@ impl LocalMailVault {
         let report = verify_dkim_with_network(
             &raw_eml,
             &resolvers,
-            &transport,
+            &transport.without_egress_sink(),
             std::time::Duration::from_secs(4),
         );
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2468,6 +2834,26 @@ impl LocalMailVault {
         res
     }
 
+    /// Builds a deadlock-free egress sink that writes custom DNS (`PlainUdp`/`DoT`/`DoH`)
+    /// and proxy tunnel failures using a short-lived independent SQLCipher connection.
+    fn make_network_egress_sink(&self) -> mail_protocol::network::NetworkEgressSink {
+        let db_path = self.db_path.clone();
+        let db_key = Arc::clone(&self.db_key);
+        Arc::new(move |cat, host, reason, bytes_sent, allowed| {
+            if let Ok(db) = MailDatabase::open_encrypted(&db_path, &db_key) {
+                let _ = db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_epoch_ms(),
+                    category: cat,
+                    target_host: host.to_owned(),
+                    reason: reason.to_owned(),
+                    bytes_sent,
+                    allowed,
+                });
+            }
+        })
+    }
+
     /// Loads global proxy + DNS config together with the AEAD-decrypted proxy password.
     pub fn load_network_transport_config(&self) -> NetworkTransportConfig {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2479,7 +2865,9 @@ impl LocalMailVault {
             .flatten()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .filter(|s| !s.is_empty());
+        drop(guard);
         NetworkTransportConfig::new(settings.proxy, proxy_password, settings.dns)
+            .with_egress_sink(self.make_network_egress_sink())
     }
 
     /// AEAD-seals the global proxy password into `app_secrets` and refreshes runtime transport.
@@ -2508,18 +2896,35 @@ impl LocalMailVault {
     /// Tests global proxy connectivity (e.g. against `cloudflare.com:443`) and logs to ledger.
     pub fn test_proxy_now(&self, cfg_override: Option<NetworkTransportConfig>) -> Result<u64, String> {
         let cfg = cfg_override.unwrap_or_else(|| self.load_network_transport_config());
-        let ms = test_proxy_connectivity(&cfg, "cloudflare.com", 443, Duration::from_secs(6))?;
+        let clean = cfg.without_egress_sink();
+        let target = format!("{}:{}", cfg.proxy.host, cfg.proxy.port);
+        let res = test_proxy_connectivity(&clean, "cloudflare.com", 443, Duration::from_secs(6));
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = guard.db.record_ledger_entry(&OutboundLedgerEntry {
-            id: 0,
-            timestamp_ms: now_epoch_ms(),
-            category: EgressCategory::ManualDkimDns,
-            target_host: format!("{}:{}", cfg.proxy.host, cfg.proxy.port),
-            reason: format!("Proxy connectivity test ({:?}, {ms}ms)", cfg.proxy.mode),
-            bytes_sent: 0,
-            allowed: true,
-        });
-        Ok(ms)
+        match &res {
+            Ok(ms) => {
+                let _ = guard.db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_epoch_ms(),
+                    category: EgressCategory::DnsAndProxy,
+                    target_host: target,
+                    reason: format!("Proxy connectivity test ({:?}, {ms}ms)", cfg.proxy.mode),
+                    bytes_sent: 0,
+                    allowed: true,
+                });
+            }
+            Err(err) => {
+                let _ = guard.db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_epoch_ms(),
+                    category: EgressCategory::DnsAndProxy,
+                    target_host: target,
+                    reason: format!("Proxy connectivity test failed ({:?}): {err}", cfg.proxy.mode),
+                    bytes_sent: 0,
+                    allowed: false,
+                });
+            }
+        }
+        res
     }
 
     /// Tests configured DNS resolution (`example.com`) and logs to ledger.
@@ -2528,22 +2933,43 @@ impl LocalMailVault {
         cfg_override: Option<NetworkTransportConfig>,
     ) -> Result<(Vec<String>, u64, String), String> {
         let cfg = cfg_override.unwrap_or_else(|| self.load_network_transport_config());
-        let res = test_dns_resolution(&cfg, "example.com", Duration::from_secs(6))?;
+        let clean = cfg.without_egress_sink();
+        let res = test_dns_resolution(&clean, "example.com", Duration::from_secs(6));
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = guard.db.record_ledger_entry(&OutboundLedgerEntry {
-            id: 0,
-            timestamp_ms: now_epoch_ms(),
-            category: EgressCategory::ManualDkimDns,
-            target_host: res.2.clone(),
-            reason: format!("DNS resolver test ({}ms, {} addr)", res.1, res.0.len()),
-            bytes_sent: 0,
-            allowed: true,
-        });
-        Ok(res)
+        match &res {
+            Ok(ok) => {
+                let _ = guard.db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_epoch_ms(),
+                    category: EgressCategory::DnsAndProxy,
+                    target_host: ok.2.clone(),
+                    reason: format!("DNS resolver test ({}ms, {} addr)", ok.1, ok.0.len()),
+                    bytes_sent: 0,
+                    allowed: true,
+                });
+            }
+            Err(err) => {
+                let target = if cfg.dns.servers.is_empty() {
+                    format!("{:?}", cfg.dns.mode)
+                } else {
+                    cfg.dns.servers.join(",")
+                };
+                let _ = guard.db.record_ledger_entry(&OutboundLedgerEntry {
+                    id: 0,
+                    timestamp_ms: now_epoch_ms(),
+                    category: EgressCategory::DnsAndProxy,
+                    target_host: target,
+                    reason: format!("DNS resolver test failed: {err}"),
+                    bytes_sent: 0,
+                    allowed: false,
+                });
+            }
+        }
+        res
     }
 
     pub fn list_pgp_keys(&self) -> Result<Vec<PgpKeyRecord>, String> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).db.list_pgp_keys()
+        self.with_readonly_db(|db| db.list_pgp_keys())
     }
 
     pub fn generate_account_pgp_key(
@@ -2724,7 +3150,7 @@ impl LocalMailVault {
     }
 
     pub fn list_smime_certs(&self) -> Result<Vec<SmimeCertRecord>, String> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).db.list_smime_certs()
+        self.with_readonly_db(|db| db.list_smime_certs())
     }
 
     pub fn generate_account_smime_cert(
@@ -2977,11 +3403,7 @@ impl LocalMailVault {
     }
 
     pub fn load_spam_model_stats(&self) -> Result<SpamModelStats, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .load_spam_model_stats()
+        self.with_readonly_db(|db| db.load_spam_model_stats())
     }
 
     pub fn reset_spam_model(&self) -> Result<(), String> {
@@ -3008,7 +3430,7 @@ impl LocalMailVault {
     }
 
     pub fn list_spam_rules(&self) -> Result<Vec<SpamRuleRecord>, String> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).db.list_spam_rules()
+        self.with_readonly_db(|db| db.list_spam_rules())
     }
 
     pub fn delete_spam_rule(&self, rule_id: &str) -> Result<bool, String> {
@@ -3092,11 +3514,7 @@ impl LocalMailVault {
     }
 
     pub fn list_drafts(&self, account_id: Option<&str>) -> Result<Vec<DraftRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_drafts(account_id)
+        self.with_readonly_db(|db| db.list_drafts(account_id))
     }
 
     pub fn delete_draft(&self, draft_id: &str) -> Result<(), String> {
@@ -3522,11 +3940,33 @@ impl LocalMailVault {
         &self,
         account_id: &str,
     ) -> Result<std::collections::HashSet<String>, String> {
+        self.with_readonly_db(|db| db.list_known_contact_domains(account_id))
+    }
+
+    /// Reads cached sender domains strictly from `account_sender_domains` (O(D), zero table scan).
+    pub fn list_known_contact_domains_fast(
+        &self,
+        account_id: &str,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        self.with_readonly_db(|db| db.list_known_contact_domains_cached(account_id))
+    }
+
+    /// Performs the one-time non-blocking backfill of `account_sender_domains` on a read-only
+    /// connection, acquiring the write lock only briefly to commit distinct `(account_id, domain)` rows.
+    /// Returns `Ok(true)` if backfill ran, or `Ok(false)` if already ready.
+    pub fn ensure_sender_domains_backfilled(&self) -> Result<bool, String> {
+        let already_ready =
+            self.with_readonly_db(|db| db.has_app_flag("sender_domains_v1_ready"))?;
+        if already_ready {
+            return Ok(false);
+        }
+        let pairs = self.with_readonly_db(|db| db.scan_all_sender_domains())?;
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .db
-            .list_known_contact_domains(account_id)
+            .apply_backfilled_sender_domains(&pairs)?;
+        Ok(true)
     }
 
     pub fn flush_pending_notifications(&self, privacy_mode: bool) -> Result<usize, String> {
@@ -3607,14 +4047,6 @@ impl LocalMailVault {
         Ok(count)
     }
 
-    pub fn get_message_by_id(&self, message_id: &str) -> Result<Option<MessageRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .get_message_by_id(message_id)
-    }
-
     pub fn get_account_identity(&self, account_id: &str) -> Result<AccountIdentityRecord, String> {
         Ok(self
             .inner
@@ -3626,11 +4058,7 @@ impl LocalMailVault {
     }
 
     pub fn list_account_identities(&self) -> Result<Vec<AccountIdentityRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_account_identities()
+        self.with_readonly_db(|db| db.list_account_identities())
     }
 
     pub fn save_account_identity(
@@ -3659,11 +4087,7 @@ impl LocalMailVault {
     }
 
     pub fn list_mail_filter_rules(&self) -> Result<Vec<MailFilterRuleRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_mail_filter_rules()
+        self.with_readonly_db(|db| db.list_mail_filter_rules())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3820,6 +4244,14 @@ impl LocalMailVault {
         }
         let orphan_files = blobs.cleanup_orphan_legacy_files(&all_live_uuids)?;
         total.orphan_rows_deleted += orphan_files;
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(live_ids) = guard.db.list_all_message_ids() {
+                if let Ok((swept, _)) = guard.remote_cache.reconcile_live_messages(&live_ids) {
+                    total.orphan_rows_deleted += swept;
+                }
+            }
+        }
         Ok(total)
     }
 }
@@ -4427,19 +4859,11 @@ impl LocalMailVault {
         query: &str,
         starred_only: bool,
     ) -> Result<Vec<ContactRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_contacts(query, starred_only)
+        self.with_readonly_db(|db| db.list_contacts(query, starred_only))
     }
 
     pub fn list_contact_emails(&self) -> Result<std::collections::HashSet<String>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_contact_emails()
+        self.with_readonly_db(|db| db.list_contact_emails())
     }
 
     pub fn save_contact(&self, mut contact: ContactRecord) -> Result<ContactRecord, String> {
@@ -4593,11 +5017,7 @@ impl LocalMailVault {
     ) -> Result<Vec<CalendarEventRecord>, String> {
         let (start_ms, end_ms) =
             mail_core::presentation::month_grid_epoch_range(year, month, tz_offset_secs);
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_calendar_events(start_ms, end_ms)
+        self.with_readonly_db(|db| db.list_calendar_events(start_ms, end_ms))
     }
 
     pub fn list_all_calendar_events(&self) -> Result<Vec<CalendarEventRecord>, String> {
@@ -4726,11 +5146,7 @@ impl LocalMailVault {
         filter: TaskFilter,
         tz_offset_secs: i64,
     ) -> Result<Vec<TaskRecord>, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .list_tasks(filter, now_epoch_ms(), tz_offset_secs)
+        self.with_readonly_db(|db| db.list_tasks(filter, now_epoch_ms(), tz_offset_secs))
     }
 
     pub fn save_task(&self, mut task: TaskRecord) -> Result<TaskRecord, String> {
@@ -5162,8 +5578,37 @@ impl LocalMailVault {
         )
     }
 
-    /// Computes live disk usage breakdown for the Data Directory & Maintenance settings card.
-    pub fn data_dir_overview(&self) -> DataDirOverview {
+    /// Lightweight startup metadata snapshot with zero directory tree walks (< 0.1 ms).
+    pub fn data_dir_overview_fast(&self) -> DataDirOverview {
+        let boot = mail_platform::bootstrap::load_bootstrap_config();
+        let log_dir = mail_platform::bootstrap::resolve_log_dir(&boot);
+        let main_db_bytes = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
+            + std::fs::metadata(self.db_path.with_file_name("tmail.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        DataDirOverview {
+            data_dir: self.data_dir.clone(),
+            default_data_dir: persistent_os_data_dir(),
+            is_custom_dir: boot.custom_data_dir.is_some(),
+            log_dir,
+            log_enabled: boot.log_enabled,
+            log_level: boot.log_level,
+            log_retention_days: boot.log_retention_days,
+            log_file_count: 0,
+            log_total_bytes: 0,
+            main_db_bytes,
+            account_blob_db_bytes: 0,
+            large_blob_bytes: 0,
+            quarantine_bytes: 0,
+            tmp_cache_bytes: 0,
+            remote_image_cache_bytes: 0,
+            remote_image_cache_count: 0,
+            remote_image_cache_messages: 0,
+        }
+    }
+
+    /// Computes both blob stats and full disk usage overview with a single 256-bucket traversal.
+    pub fn blob_and_data_dir_overview(&self) -> (BlobStorageStats, DataDirOverview) {
         let boot = mail_platform::bootstrap::load_bootstrap_config();
         let log_dir = mail_platform::bootstrap::resolve_log_dir(&boot);
         let log_stats = mail_core::app_log::compute_log_dir_stats(&log_dir);
@@ -5174,7 +5619,8 @@ impl LocalMailVault {
                 .unwrap_or(0);
         let tmp_dir = self.data_dir.join("tmp");
         let tmp_cache_bytes = dir_total_bytes(&tmp_dir);
-        DataDirOverview {
+        let rimg_stats = self.remote_image_cache_stats();
+        let overview = DataDirOverview {
             data_dir: self.data_dir.clone(),
             default_data_dir: persistent_os_data_dir(),
             is_custom_dir: boot.custom_data_dir.is_some(),
@@ -5189,7 +5635,16 @@ impl LocalMailVault {
             large_blob_bytes: st.bucketed_file_bytes + st.legacy_flat_file_bytes,
             quarantine_bytes: st.quarantine_file_bytes,
             tmp_cache_bytes,
-        }
+            remote_image_cache_bytes: rimg_stats.disk_bytes,
+            remote_image_cache_count: rimg_stats.image_count,
+            remote_image_cache_messages: rimg_stats.message_count,
+        };
+        (st, overview)
+    }
+
+    /// Computes live disk usage breakdown for the Data Directory & Maintenance settings card.
+    pub fn data_dir_overview(&self) -> DataDirOverview {
+        self.blob_and_data_dir_overview().1
     }
 
     /// Safely checkpoints SQLCipher databases, copies vault data to `new_dir`, verifies
@@ -5223,6 +5678,7 @@ impl LocalMailVault {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.db.checkpoint_wal_truncate()?;
             guard.blobs.checkpoint_all_account_dbs()?;
+            guard.remote_cache.checkpoint_wal_truncate()?;
             copy_dir_skip_tmp(&self.data_dir, &target, &mut files_copied, &mut bytes_copied)
                 .map_err(|e| format!("copy vault files failed: {e}"))?;
         }
@@ -5275,6 +5731,9 @@ impl LocalMailVault {
         tmp_bytes_freed = tmp_bytes_freed.saturating_add(orphan_tmps.1);
 
         let blob_gc = self.gc_and_vacuum_all_blobs(256).unwrap_or_default();
+        let (remote_images_removed, remote_images_bytes_freed) = self
+            .clear_remote_image_cache_all()
+            .unwrap_or((0, 0));
         let db_reclaimed_bytes = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let before = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
@@ -5305,9 +5764,95 @@ impl LocalMailVault {
             orphan_blobs_removed: blob_gc.orphan_rows_deleted,
             blob_bytes_reclaimed: blob_gc.bytes_before.saturating_sub(blob_gc.bytes_after),
             db_wal_bytes_reclaimed: db_reclaimed_bytes,
+            remote_images_removed,
+            remote_images_bytes_freed,
             log_files_removed,
             log_bytes_freed,
         })
+    }
+
+    /// Saves authorized remote PNG Data URIs into the dedicated encrypted cache bucket,
+    /// strictly bound to `(account_id, message_id)`, enforcing the user's MiB quota via LRU.
+    pub fn save_cached_remote_images(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        resolved_data_uris: &std::collections::HashMap<String, String>,
+        max_mib: u32,
+    ) -> Result<(usize, usize), String> {
+        use base64::Engine as _;
+        if resolved_data_uris.is_empty() {
+            return Ok((0, 0));
+        }
+        let max_bytes = u64::from(max_mib.clamp(MIN_REMOTE_IMAGE_CACHE_MIB, MAX_REMOTE_IMAGE_CACHE_MIB))
+            .saturating_mul(1024 * 1024);
+        let mut batch = Vec::with_capacity(resolved_data_uris.len());
+        for (url, uri) in resolved_data_uris {
+            let Some(b64) = uri.strip_prefix("data:image/png;base64,") else {
+                continue;
+            };
+            let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                continue;
+            };
+            let (width, height) = parse_png_ihdr_dims(&png_bytes).unwrap_or((0, 0));
+            batch.push(RemoteImageCacheInput {
+                url: url.clone(),
+                png_bytes,
+                width,
+                height,
+            });
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .remote_cache
+            .put_batch(account_id, message_id, &batch, max_bytes, now_epoch_ms())
+    }
+
+    /// Loads encrypted cached remote images bound strictly to `(account_id, message_id)`
+    /// as `url -> data:image/png;base64,...` with zero network egress.
+    pub fn load_cached_remote_images(
+        &self,
+        account_id: &str,
+        message_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        use base64::Engine as _;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard
+            .remote_cache
+            .get_for_message(account_id, message_id, now_epoch_ms())?;
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for entry in rows {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&entry.png_bytes);
+            map.insert(entry.url, format!("data:image/png;base64,{b64}"));
+        }
+        Ok(map)
+    }
+
+    pub fn clear_remote_image_cache_for_message(
+        &self,
+        message_id: &str,
+    ) -> Result<(usize, u64), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .remote_cache
+            .delete_for_messages(&[message_id.to_owned()])
+    }
+
+    pub fn clear_remote_image_cache_all(&self) -> Result<(usize, u64), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remote_cache.clear_all()
+    }
+
+    pub fn enforce_remote_image_cache_quota(&self, max_mib: u32) -> Result<(usize, u64), String> {
+        let max_bytes = u64::from(max_mib.clamp(MIN_REMOTE_IMAGE_CACHE_MIB, MAX_REMOTE_IMAGE_CACHE_MIB))
+            .saturating_mul(1024 * 1024);
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remote_cache.enforce_quota(max_bytes)
+    }
+
+    pub fn remote_image_cache_stats(&self) -> RemoteImageCacheStats {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remote_cache.stats()
     }
 
     /// Resets `AppSettingsRecord` to defaults while keeping all accounts, mail, PIM, and keys intact.
@@ -5355,6 +5900,19 @@ pub struct DataDirOverview {
     pub large_blob_bytes: u64,
     pub quarantine_bytes: u64,
     pub tmp_cache_bytes: u64,
+    pub remote_image_cache_bytes: u64,
+    pub remote_image_cache_count: usize,
+    pub remote_image_cache_messages: usize,
+}
+
+fn parse_png_ihdr_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        Some((w, h))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -5373,6 +5931,8 @@ pub struct CacheClearReport {
     pub orphan_blobs_removed: usize,
     pub blob_bytes_reclaimed: u64,
     pub db_wal_bytes_reclaimed: u64,
+    pub remote_images_removed: usize,
+    pub remote_images_bytes_freed: u64,
     pub log_files_removed: usize,
     pub log_bytes_freed: u64,
 }
@@ -5382,6 +5942,7 @@ impl CacheClearReport {
         self.tmp_bytes_freed
             .saturating_add(self.blob_bytes_reclaimed)
             .saturating_add(self.db_wal_bytes_reclaimed)
+            .saturating_add(self.remote_images_bytes_freed)
             .saturating_add(self.log_bytes_freed)
     }
 }
@@ -6406,6 +6967,81 @@ mod tests {
         let reset_s = vault.reset_settings_only().unwrap();
         assert!(!reset_s.dark_mode);
         assert_eq!(vault.list_accounts().unwrap().len(), orig_accounts.len());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_image_cache_bucket_binds_to_messages_cascades_delete_and_clears() {
+        let root = std::env::temp_dir().join(format!("tmail-vault-rimg-{}", uuid::Uuid::new_v4()));
+        let kr = MemoryKeyring::new(true);
+        let vault = LocalMailVault::open_with_backend(root.clone(), kr, None).unwrap();
+        let accounts = vault.list_accounts().unwrap();
+        let acct_id = accounts[0].id.clone();
+        let msgs = vault.search_messages(Some(&acct_id), None, "", 5).unwrap();
+        assert!(msgs.len() >= 2, "seeded vault should have at least 2 messages");
+        let m1 = msgs[0].id.clone();
+        let m2 = msgs[1].id.clone();
+
+        const PNG_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let mut batch1 = std::collections::HashMap::new();
+        batch1.insert("https://cdn.example.invalid/m1.png".to_owned(), PNG_URI.to_owned());
+        let mut batch2 = std::collections::HashMap::new();
+        batch2.insert("https://cdn.example.invalid/m2.png".to_owned(), PNG_URI.to_owned());
+
+        let (s1, _) = vault.save_cached_remote_images(&acct_id, &m1, &batch1, 128).unwrap();
+        let (s2, _) = vault.save_cached_remote_images(&acct_id, &m2, &batch2, 128).unwrap();
+        assert_eq!((s1, s2), (1, 1));
+        assert!(root.join("remote_image_cache").join("cache.db").is_file());
+
+        // Offline load returns strictly the bound image for each message.
+        let loaded_m1 = vault.load_cached_remote_images(&acct_id, &m1).unwrap();
+        assert_eq!(loaded_m1.len(), 1);
+        assert!(loaded_m1.contains_key("https://cdn.example.invalid/m1.png"));
+        let loaded_m2 = vault.load_cached_remote_images(&acct_id, &m2).unwrap();
+        assert_eq!(loaded_m2.len(), 1);
+        assert!(loaded_m2.contains_key("https://cdn.example.invalid/m2.png"));
+
+        // Permanent message purge cascades to delete ONLY m1's cached remote image.
+        vault.purge_messages_permanently(&[m1.clone()]).unwrap();
+        assert!(vault.load_cached_remote_images(&acct_id, &m1).unwrap().is_empty());
+        assert_eq!(vault.load_cached_remote_images(&acct_id, &m2).unwrap().len(), 1);
+
+        // Clear caches removes remaining cached remote images cleanly.
+        let rep = vault.clear_caches_now(false).unwrap();
+        assert_eq!(rep.remote_images_removed, 1);
+        assert!(vault.load_cached_remote_images(&acct_id, &m2).unwrap().is_empty());
+        assert_eq!(vault.remote_image_cache_stats().image_count, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_read_pool_backfill_and_fast_data_dir_overview_work() {
+        let root = std::env::temp_dir().join(format!("tmail-vault-lazy-{}", uuid::Uuid::new_v4()));
+        let kr = MemoryKeyring::new(true);
+        let vault = LocalMailVault::open_with_backend(root.clone(), kr, None).unwrap();
+
+        // read_pool starts completely empty (0 eager RO SQLCipher connections at open).
+        assert_eq!(vault.read_pool.lock().unwrap().len(), 0);
+
+        let fast = vault.data_dir_overview_fast();
+        assert_eq!(fast.data_dir, root);
+        assert_eq!(fast.account_blob_db_bytes, 0);
+        assert_eq!(fast.large_blob_bytes, 0);
+
+        let accounts = vault.list_accounts().unwrap();
+        assert!(!accounts.is_empty());
+        // After a read-only query, read_pool caches exactly 1 lazily opened RO connection.
+        assert_eq!(vault.read_pool.lock().unwrap().len(), 1);
+
+        let acct_id = &accounts[0].id;
+        assert!(!vault.list_known_contact_domains_fast(acct_id).unwrap().is_empty());
+        assert!(!vault.ensure_sender_domains_backfilled().unwrap());
+
+        let (st, full) = vault.blob_and_data_dir_overview();
+        assert_eq!(full.account_blob_db_bytes, st.account_db_bytes);
+        assert_eq!(full.large_blob_bytes, st.bucketed_file_bytes + st.legacy_flat_file_bytes);
 
         let _ = std::fs::remove_dir_all(&root);
     }
